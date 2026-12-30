@@ -38,6 +38,7 @@ import {
   fetchModelsForKeys,
   formatContextWindow,
   type GroqLiveModel,
+  type ModelProviderKind,
 } from "@/lib/models";
 import {
   deriveThreadTitle,
@@ -76,6 +77,10 @@ export interface ChatAppProps {
 
 const THEME_STORAGE_KEY = "aether_theme_v1";
 const SELECTED_MODEL_STORAGE_KEY = "aether_selected_model_v1";
+const PROVIDER_LABELS: Record<ModelProviderKind, string> = {
+  groq: "Groq",
+  openrouter: "OpenRouter",
+};
 
 function makeThreadId(): string {
   return `thread_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -151,6 +156,10 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
     "all"
   );
   const [isLoadingModels, setIsLoadingModels] = useState<boolean>(false);
+  // T3-style two-level picker: choose a provider, then one of its models
+  const [providerTab, setProviderTab] = useState<ModelProviderKind | null>(
+    null
+  );
 
   const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(true);
   const [includeTabContext, setIncludeTabContext] = useState<boolean>(false);
@@ -529,15 +538,33 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
   const isKeyReady =
     hasEncryptedKey && (envelope?.mode === "device" || vaultUnlocked);
 
+  const providerHasKey: Record<ModelProviderKind, boolean> = {
+    groq: Boolean(envelope?.hasGroqKey),
+    openrouter: Boolean(envelope?.hasOpenRouterKey),
+  };
+  const activeProvider: ModelProviderKind =
+    providerTab ??
+    currentModel?.provider ??
+    (providerHasKey.groq ? "groq" : "openrouter");
+
+  const providerModelCounts = useMemo(() => {
+    const counts: Record<ModelProviderKind, number> = { groq: 0, openrouter: 0 };
+    for (const m of availableModels) counts[m.provider] += 1;
+    return counts;
+  }, [availableModels]);
+
   const filteredModels = useMemo(() => {
+    const ofProvider = availableModels.filter(
+      (m) => m.provider === activeProvider
+    );
     if (modelFilter === "open") {
-      return availableModels.filter((m) => m.restrictionLevel !== "strict");
+      return ofProvider.filter((m) => m.restrictionLevel !== "strict");
     }
     if (modelFilter === "free") {
-      return availableModels.filter((m) => m.isFree);
+      return ofProvider.filter((m) => m.isFree);
     }
-    return availableModels;
-  }, [availableModels, modelFilter]);
+    return ofProvider;
+  }, [availableModels, modelFilter, activeProvider]);
 
   async function handleRetryMessage(targetMessageId?: string) {
     if (messages.length === 0) return;
@@ -863,7 +890,11 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                   <span>Loading models…</span>
                 </div>
               ) : (
-                <DropdownMenu>
+                <DropdownMenu
+                  onOpenChange={(open) => {
+                    if (open) setProviderTab(null);
+                  }}
+                >
                   <DropdownMenuTrigger asChild>
                     <Button
                       type="button"
@@ -871,6 +902,12 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                       size="sm"
                       className="gap-1.5 text-foreground font-medium max-w-[205px] sm:max-w-none"
                     >
+                      {currentModel && (
+                        <span className="hidden sm:inline text-muted-foreground font-normal">
+                          {PROVIDER_LABELS[currentModel.provider]}
+                          <span className="mx-1 text-border">/</span>
+                        </span>
+                      )}
                       <span className="truncate">
                         {currentModel
                           ? currentModel.name
@@ -897,6 +934,42 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                     align="start"
                     className="w-84 max-h-[72vh] overflow-y-auto"
                   >
+                    {/* Provider switcher — pick a provider, then a model */}
+                    <div
+                      role="tablist"
+                      aria-label="Provider"
+                      className="grid grid-cols-2 gap-1 p-1 mx-1 mt-1 mb-1.5 rounded-xl bg-secondary/60"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {(["groq", "openrouter"] as const).map((prov) => {
+                        const active = activeProvider === prov;
+                        const hasKey = providerHasKey[prov];
+                        return (
+                          <button
+                            key={prov}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setProviderTab(prov);
+                            }}
+                            className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                              active
+                                ? "bg-background text-foreground shadow-sm"
+                                : "text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            <span>{PROVIDER_LABELS[prov]}</span>
+                            <span className="font-mono text-[10px] text-muted-foreground">
+                              {hasKey ? providerModelCounts[prov] : "no key"}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
                     {/* Quick Restriction & Free Filter Tabs */}
                     <div
                       className="flex items-center gap-1 px-1.5 pt-1 pb-2 border-b border-border mb-1"
@@ -928,9 +1001,28 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                       ))}
                     </div>
 
-                    {filteredModels.length === 0 ? (
+                    {!providerHasKey[activeProvider] ? (
+                      <div className="px-3 py-3 space-y-2">
+                        <p className="text-xs text-muted-foreground">
+                          Add a {PROVIDER_LABELS[activeProvider]} key to use
+                          its models alongside your other provider.
+                        </p>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-xs"
+                          onClick={() => setKeyModalOpen(true)}
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                          Add {PROVIDER_LABELS[activeProvider]} key
+                        </Button>
+                      </div>
+                    ) : filteredModels.length === 0 ? (
                       <div className="px-3 py-2.5 text-xs text-muted-foreground">
-                        No models match this filter on your current API key(s).
+                        {providerModelCounts[activeProvider] === 0
+                          ? `Couldn't load ${PROVIDER_LABELS[activeProvider]} models. Try Refresh below.`
+                          : "No models match this filter."}
                       </div>
                     ) : (
                       filteredModels.map((m) => {

@@ -594,7 +594,7 @@ export function KeyVaultModal({
                       rows={3}
                       value={customSystemPrompt}
                       onChange={(e) => setCustomSystemPrompt(e.target.value)}
-                      placeholder="e.g., Answer candidly without unnecessary disclaimers…"
+                      placeholder="Candid mode is on by default: direct answers, no lectures or boilerplate disclaimers. Add your own rules here, e.g. tone, length, persona…"
                       className="w-full rounded-lg border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25"
                     />
                   </div>
