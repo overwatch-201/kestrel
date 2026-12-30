@@ -7,7 +7,6 @@ import {
   AlertCircle,
   ArrowUp,
   Check,
-  ChevronDown,
   CornerUpLeft,
   FileCode2,
   FileText,
@@ -20,7 +19,6 @@ import {
   PanelLeft,
   Paperclip,
   Plus,
-  RefreshCw,
   RotateCcw,
   Square,
   Sun,
@@ -36,7 +34,6 @@ import {
 } from "@/lib/crypto-vault";
 import {
   fetchModelsForKeys,
-  formatContextWindow,
   type GroqLiveModel,
   type ModelProviderKind,
 } from "@/lib/models";
@@ -55,15 +52,9 @@ import {
 } from "@/lib/attachments";
 import { KestrelMark } from "@/components/KestrelMark";
 import { KeyVaultModal } from "@/components/KeyVaultModal";
+import { ModelPicker } from "@/components/ModelPicker";
 import { MessageList, type ReplyReference } from "@/components/MessageList";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import {
   Tooltip,
   TooltipContent,
@@ -77,10 +68,6 @@ export interface ChatAppProps {
 
 const THEME_STORAGE_KEY = "aether_theme_v1";
 const SELECTED_MODEL_STORAGE_KEY = "aether_selected_model_v1";
-const PROVIDER_LABELS: Record<ModelProviderKind, string> = {
-  groq: "Groq",
-  openrouter: "OpenRouter",
-};
 
 function makeThreadId(): string {
   return `thread_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -152,14 +139,7 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
   // Strictly dynamic models fetched from the user's API keys — zero hardcoded defaults
   const [availableModels, setAvailableModels] = useState<GroqLiveModel[]>([]);
   const [modelId, setModelId] = useState<string>("");
-  const [modelFilter, setModelFilter] = useState<"all" | "open" | "free">(
-    "all"
-  );
   const [isLoadingModels, setIsLoadingModels] = useState<boolean>(false);
-  // T3-style two-level picker: choose a provider, then one of its models
-  const [providerTab, setProviderTab] = useState<ModelProviderKind | null>(
-    null
-  );
 
   const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(true);
   const [includeTabContext, setIncludeTabContext] = useState<boolean>(false);
@@ -542,29 +522,6 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
     groq: Boolean(envelope?.hasGroqKey),
     openrouter: Boolean(envelope?.hasOpenRouterKey),
   };
-  const activeProvider: ModelProviderKind =
-    providerTab ??
-    currentModel?.provider ??
-    (providerHasKey.groq ? "groq" : "openrouter");
-
-  const providerModelCounts = useMemo(() => {
-    const counts: Record<ModelProviderKind, number> = { groq: 0, openrouter: 0 };
-    for (const m of availableModels) counts[m.provider] += 1;
-    return counts;
-  }, [availableModels]);
-
-  const filteredModels = useMemo(() => {
-    const ofProvider = availableModels.filter(
-      (m) => m.provider === activeProvider
-    );
-    if (modelFilter === "open") {
-      return ofProvider.filter((m) => m.restrictionLevel !== "strict");
-    }
-    if (modelFilter === "free") {
-      return ofProvider.filter((m) => m.isFree);
-    }
-    return ofProvider;
-  }, [availableModels, modelFilter, activeProvider]);
 
   async function handleRetryMessage(targetMessageId?: string) {
     if (messages.length === 0) return;
@@ -1229,207 +1186,16 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                             : "Unlock key to load models"}
                         </span>
                       </Button>
-                    ) : isLoadingModels && availableModels.length === 0 ? (
-                      <div className="inline-flex items-center gap-1.5 px-2.5 text-xs text-muted-foreground">
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>Loading models…</span>
-                      </div>
                     ) : (
-                      <DropdownMenu
-                        onOpenChange={(open) => {
-                          if (open) setProviderTab(null);
-                        }}
-                      >
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            className="h-7 gap-1.5 rounded-full px-2.5 text-xs text-foreground font-medium min-w-0 max-w-full @[30rem]:max-w-[320px]"
-                          >
-                            {currentModel && (
-                              <span className="hidden @[30rem]:inline shrink-0 text-muted-foreground font-normal">
-                                {PROVIDER_LABELS[currentModel.provider]}
-                                <span className="mx-1 text-border">/</span>
-                              </span>
-                            )}
-                            <span className="truncate">
-                              {currentModel
-                                ? currentModel.name
-                                : "No chat models enabled"}
-                            </span>
-                            {currentModel &&
-                              currentModel.restrictionLevel !== "strict" && (
-                                <span
-                                  className={`hidden sm:inline-block rounded-full border px-1.5 py-0.2 text-[10px] font-medium ${
-                                    currentModel.restrictionLevel === "unrestricted"
-                                      ? "border-verified/35 bg-verified/12 text-verified"
-                                      : "border-primary/30 bg-primary/10 text-primary"
-                                  }`}
-                                >
-                                  {currentModel.restrictionLevel === "unrestricted"
-                                    ? "Unrestricted"
-                                    : "No Filter"}
-                                </span>
-                              )}
-                            <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent
-                          side="top"
-                          align="end"
-                          sideOffset={8}
-                          className="w-84 max-h-[min(72vh,560px)] overflow-y-auto"
-                        >
-                          {/* Provider switcher — pick a provider, then a model */}
-                          <div
-                            role="tablist"
-                            aria-label="Provider"
-                            className="grid grid-cols-2 gap-1 p-1 mx-1 mt-1 mb-1.5 rounded-xl bg-secondary/60"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            {(["groq", "openrouter"] as const).map((prov) => {
-                              const active = activeProvider === prov;
-                              const hasKey = providerHasKey[prov];
-                              return (
-                                <button
-                                  key={prov}
-                                  type="button"
-                                  role="tab"
-                                  aria-selected={active}
-                                  onClick={(e) => {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    setProviderTab(prov);
-                                  }}
-                                  className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                                    active
-                                      ? "bg-background text-foreground shadow-sm"
-                                      : "text-muted-foreground hover:text-foreground"
-                                  }`}
-                                >
-                                  <span>{PROVIDER_LABELS[prov]}</span>
-                                  <span className="font-mono text-[10px] text-muted-foreground">
-                                    {hasKey ? providerModelCounts[prov] : "no key"}
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-
-                          {/* Quick Restriction & Free Filter Tabs */}
-                          <div
-                            className="flex items-center gap-1 px-1.5 pt-1 pb-2 border-b border-border mb-1"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            {(
-                              [
-                                { id: "all", label: "All" },
-                                { id: "open", label: "No Restrictions" },
-                                { id: "free", label: "Free Only" },
-                              ] as const
-                            ).map((tab) => (
-                              <button
-                                key={tab.id}
-                                type="button"
-                                onClick={(e) => {
-                                  e.preventDefault();
-                                  e.stopPropagation();
-                                  setModelFilter(tab.id);
-                                }}
-                                className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
-                                  modelFilter === tab.id
-                                    ? "bg-accent text-foreground"
-                                    : "text-muted-foreground hover:text-foreground"
-                                }`}
-                              >
-                                {tab.label}
-                              </button>
-                            ))}
-                          </div>
-
-                          {!providerHasKey[activeProvider] ? (
-                            <div className="px-3 py-3 space-y-2">
-                              <p className="text-xs text-muted-foreground">
-                                Add a {PROVIDER_LABELS[activeProvider]} key to use
-                                its models alongside your other provider.
-                              </p>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                className="h-7 text-xs"
-                                onClick={() => setKeyModalOpen(true)}
-                              >
-                                <KeyRound className="h-3.5 w-3.5" />
-                                Add {PROVIDER_LABELS[activeProvider]} key
-                              </Button>
-                            </div>
-                          ) : filteredModels.length === 0 ? (
-                            <div className="px-3 py-2.5 text-xs text-muted-foreground">
-                              {providerModelCounts[activeProvider] === 0
-                                ? `Couldn't load ${PROVIDER_LABELS[activeProvider]} models. Try Refresh below.`
-                                : "No models match this filter."}
-                            </div>
-                          ) : (
-                            filteredModels.map((m) => {
-                              const selected = m.id === (currentModel?.id ?? modelId);
-                              const ctxBadge = formatContextWindow(m.contextWindow);
-                              const badgeClass =
-                                m.restrictionLevel === "unrestricted"
-                                  ? "border-verified/35 bg-verified/12 text-verified"
-                                  : m.restrictionLevel === "open"
-                                  ? "border-primary/30 bg-primary/10 text-primary"
-                                  : "border-border bg-secondary text-muted-foreground";
-
-                              return (
-                                <DropdownMenuItem
-                                  key={m.id}
-                                  onSelect={() => selectModel(m.id)}
-                                  className="flex items-start justify-between gap-2"
-                                >
-                                  <div className="space-y-0.5 min-w-0 flex-1">
-                                    <div className="flex items-center justify-between gap-1.5">
-                                      <span className="font-medium text-foreground truncate">
-                                        {m.name}
-                                      </span>
-                                      <span
-                                        className={`rounded-full border px-1.5 py-0.2 text-[10px] font-medium shrink-0 ${badgeClass}`}
-                                      >
-                                        {m.policyLabel}
-                                      </span>
-                                    </div>
-                                    <p className="font-mono text-[11px] text-muted-foreground truncate">
-                                      {m.ownedBy}
-                                      {ctxBadge ? ` · ${ctxBadge}` : ""} ·{" "}
-                                      {m.rawModelId}
-                                    </p>
-                                  </div>
-                                  {selected && (
-                                    <Check className="h-3.5 w-3.5 text-primary shrink-0 mt-1" />
-                                  )}
-                                </DropdownMenuItem>
-                              );
-                            })
-                          )}
-
-                          <DropdownMenuSeparator />
-                          <DropdownMenuItem
-                            onSelect={(e) => {
-                              e.preventDefault();
-                              handleRefreshModels();
-                            }}
-                            className="flex items-center gap-2 text-xs text-muted-foreground"
-                          >
-                            <RefreshCw
-                              className={`h-3.5 w-3.5 ${
-                                isLoadingModels ? "animate-spin" : ""
-                              }`}
-                            />
-                            <span>Refresh models from API key</span>
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
+                      <ModelPicker
+                        models={availableModels}
+                        currentModel={currentModel}
+                        providerHasKey={providerHasKey}
+                        isLoading={isLoadingModels}
+                        onSelect={selectModel}
+                        onRefresh={handleRefreshModels}
+                        onAddKey={() => setKeyModalOpen(true)}
+                      />
                     )}
                   {status === "streaming" || status === "submitted" ? (
                     <Button
