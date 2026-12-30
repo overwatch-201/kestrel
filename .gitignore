@@ -1,0 +1,11 @@
+node_modules/
+.next/
+out/
+extension/dist/
+.DS_Store
+*.pem
+.env*
+.vercel
+*.tsbuildinfo
+next-env.d.ts
+AGENTS.md

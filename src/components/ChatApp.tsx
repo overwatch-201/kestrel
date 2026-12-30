@@ -1,0 +1,1193 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useChat } from "@ai-sdk/react";
+import { DefaultChatTransport, type UIMessage } from "ai";
+import {
+  AlertCircle,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  FileCode2,
+  FileText,
+  Globe,
+  KeyRound,
+  Loader2,
+  Lock,
+  Mic,
+  Moon,
+  PanelLeft,
+  Paperclip,
+  Plus,
+  RefreshCw,
+  Square,
+  Sun,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  decryptSecrets,
+  getVaultEnvelope,
+  isPassphraseSessionUnlocked,
+  type EncryptedVaultEnvelope,
+} from "@/lib/crypto-vault";
+import {
+  fetchModelsForApiKey,
+  formatContextWindow,
+  type GroqLiveModel,
+} from "@/lib/models";
+import {
+  deriveThreadTitle,
+  loadConversations,
+  saveConversations,
+  type ConversationThread,
+} from "@/lib/conversations-store";
+import { runChatStream, type PageContextPayload } from "@/lib/ai-engine";
+import { generateSmartThreadTitle } from "@/lib/title-generator";
+import {
+  buildMessagePayloadFromAttachments,
+  prepareAttachment,
+  type PreparedAttachment,
+} from "@/lib/attachments";
+import { KestrelMark } from "@/components/KestrelMark";
+import { KeyVaultModal } from "@/components/KeyVaultModal";
+import { MessageList } from "@/components/MessageList";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+
+export interface ChatAppProps {
+  isExtension?: boolean;
+}
+
+const THEME_STORAGE_KEY = "aether_theme_v1";
+const SELECTED_MODEL_STORAGE_KEY = "aether_selected_model_v1";
+
+function makeThreadId(): string {
+  return `thread_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+async function captureActiveChromeTab(): Promise<PageContextPayload | null> {
+  if (typeof chrome === "undefined" || !chrome.tabs || !chrome.scripting) {
+    return null;
+  }
+
+  try {
+    const [tab] = await chrome.tabs.query({
+      active: true,
+      currentWindow: true,
+    });
+    if (!tab?.id || !tab.url || !/^https?:/i.test(tab.url)) {
+      return null;
+    }
+
+    const injected = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => {
+        const text = (document.body?.innerText || "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 8000);
+        return {
+          title: document.title || "",
+          url: window.location.href,
+          content: text,
+        };
+      },
+    });
+
+    return injected?.[0]?.result ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function ChatApp({ isExtension = false }: ChatAppProps) {
+  const [threads, setThreads] = useState<ConversationThread[]>([]);
+  const [activeThreadId, setActiveThreadId] = useState<string>(() =>
+    makeThreadId()
+  );
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [theme, setTheme] = useState<"dark" | "light">("dark");
+
+  // Strictly dynamic models fetched from the user's Groq API key — zero hardcoded defaults
+  const [availableModels, setAvailableModels] = useState<GroqLiveModel[]>([]);
+  const [modelId, setModelId] = useState<string>("");
+  const [isLoadingModels, setIsLoadingModels] = useState<boolean>(false);
+
+  const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(true);
+  const [includeTabContext, setIncludeTabContext] = useState<boolean>(false);
+  const [activeTabPreview, setActiveTabPreview] =
+    useState<PageContextPayload | null>(null);
+
+  const [envelope, setEnvelope] = useState<EncryptedVaultEnvelope | null>(null);
+  const [vaultUnlocked, setVaultUnlocked] = useState<boolean>(false);
+  const [keyModalOpen, setKeyModalOpen] = useState<boolean>(false);
+
+  const [input, setInput] = useState<string>("");
+  const [attachments, setAttachments] = useState<PreparedAttachment[]>([]);
+  const [isProcessingFiles, setIsProcessingFiles] = useState<boolean>(false);
+  const [isDraggingOver, setIsDraggingOver] = useState<boolean>(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const titlingInFlightRef = useRef<Set<string>>(new Set());
+
+  const runtimeConfigRef = useRef({
+    modelId,
+    webSearchEnabled,
+    includeTabContext,
+    isExtension,
+  });
+  runtimeConfigRef.current = {
+    modelId,
+    webSearchEnabled,
+    includeTabContext,
+    isExtension,
+  };
+
+  const syncModelsFromApiKey = useCallback(async (apiKey: string) => {
+    setIsLoadingModels(true);
+    try {
+      const liveModels = await fetchModelsForApiKey(apiKey);
+      setAvailableModels(liveModels);
+
+      const savedModel =
+        typeof window !== "undefined"
+          ? window.localStorage.getItem(SELECTED_MODEL_STORAGE_KEY)
+          : null;
+
+      setModelId((curr) => {
+        if (curr && liveModels.some((m) => m.id === curr)) {
+          return curr;
+        }
+        if (savedModel && liveModels.some((m) => m.id === savedModel)) {
+          return savedModel;
+        }
+        const firstId = liveModels[0]?.id ?? "";
+        if (firstId && typeof window !== "undefined") {
+          window.localStorage.setItem(SELECTED_MODEL_STORAGE_KEY, firstId);
+        }
+        return firstId;
+      });
+    } catch (err) {
+      setAvailableModels([]);
+      setModelId("");
+      setLocalError(
+        err instanceof Error
+          ? err.message
+          : "Could not fetch models for this Groq API key."
+      );
+    } finally {
+      setIsLoadingModels(false);
+    }
+  }, []);
+
+  const handleRefreshModels = useCallback(async () => {
+    setLocalError(null);
+    const secrets = await decryptSecrets().catch(() => null);
+    if (secrets?.groqApiKey) {
+      await syncModelsFromApiKey(secrets.groqApiKey);
+    } else {
+      setKeyModalOpen(true);
+    }
+  }, [syncModelsFromApiKey]);
+
+  function selectModel(nextId: string) {
+    setModelId(nextId);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(SELECTED_MODEL_STORAGE_KEY, nextId);
+    }
+  }
+
+  useEffect(() => {
+    const savedTheme =
+      typeof window !== "undefined"
+        ? (window.localStorage.getItem(THEME_STORAGE_KEY) as
+            | "dark"
+            | "light"
+            | null)
+        : null;
+    const initialTheme = savedTheme === "light" ? "light" : "dark";
+    setTheme(initialTheme);
+    document.documentElement.classList.toggle("dark", initialTheme === "dark");
+
+    getVaultEnvelope().then(async (env) => {
+      setEnvelope(env);
+      if (env) {
+        const unlocked =
+          env.mode === "device" ? true : isPassphraseSessionUnlocked();
+        setVaultUnlocked(unlocked);
+        if (unlocked) {
+          const secrets = await decryptSecrets().catch(() => null);
+          if (secrets?.groqApiKey) {
+            await syncModelsFromApiKey(secrets.groqApiKey);
+          }
+        }
+      }
+    });
+
+    loadConversations().then((loaded) => {
+      setThreads(loaded);
+    });
+  }, [syncModelsFromApiKey]);
+
+  useEffect(() => {
+    if (
+      !isExtension &&
+      typeof window !== "undefined" &&
+      window.innerWidth >= 1024
+    ) {
+      setSidebarOpen(true);
+    }
+  }, [isExtension]);
+
+  useEffect(() => {
+    if (!isExtension || !includeTabContext) {
+      setActiveTabPreview(null);
+      return;
+    }
+    captureActiveChromeTab().then((ctx) => setActiveTabPreview(ctx));
+  }, [isExtension, includeTabContext]);
+
+  function toggleTheme() {
+    const next = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    document.documentElement.classList.toggle("dark", next === "dark");
+    window.localStorage.setItem(THEME_STORAGE_KEY, next);
+  }
+
+  const transport = useMemo(() => {
+    return new DefaultChatTransport({
+      api: "/api/chat",
+      fetch: async (url, init) => {
+        const secrets = await decryptSecrets();
+        if (!secrets?.groqApiKey) {
+          throw new Error(
+            "No decrypted Groq API key available. Click the Key button to insert or unlock your key."
+          );
+        }
+
+        const cfg = runtimeConfigRef.current;
+        const parsedBody = init?.body
+          ? (JSON.parse(String(init.body)) as { messages: UIMessage[] })
+          : { messages: [] };
+
+        let pageContext: PageContextPayload | null = null;
+        if (cfg.isExtension && cfg.includeTabContext) {
+          pageContext = await captureActiveChromeTab();
+        }
+
+        if (cfg.isExtension && !secrets.vercelAppUrl) {
+          return runChatStream({
+            messages: parsedBody.messages,
+            groqApiKey: secrets.groqApiKey,
+            tavilyApiKey: secrets.tavilyApiKey,
+            modelId: cfg.modelId,
+            webSearchEnabled: cfg.webSearchEnabled,
+            pageContext,
+            abortSignal: init?.signal ?? undefined,
+          });
+        }
+
+        const endpoint =
+          cfg.isExtension && secrets.vercelAppUrl
+            ? `${secrets.vercelAppUrl.replace(/\/$/, "")}/api/chat`
+            : String(url);
+
+        const headers = new Headers(init?.headers);
+        headers.set("Content-Type", "application/json");
+        headers.set("x-groq-api-key", secrets.groqApiKey);
+        if (secrets.tavilyApiKey) {
+          headers.set("x-tavily-api-key", secrets.tavilyApiKey);
+        }
+
+        return fetch(endpoint, {
+          ...init,
+          headers,
+          body: JSON.stringify({
+            ...parsedBody,
+            modelId: cfg.modelId,
+            webSearchEnabled: cfg.webSearchEnabled,
+            pageContext,
+          }),
+        });
+      },
+    });
+  }, []);
+
+  const {
+    messages,
+    setMessages,
+    sendMessage,
+    regenerate,
+    stop,
+    status,
+    error,
+    clearError,
+  } = useChat({
+    transport,
+  });
+
+  useEffect(() => {
+    if (messages.length === 0) return;
+
+    setThreads((prev) => {
+      const now = Date.now();
+      const existingIdx = prev.findIndex((t) => t.id === activeThreadId);
+      const existing = existingIdx >= 0 ? prev[existingIdx] : undefined;
+      const keepAiTitle = Boolean(existing?.aiTitled && existing?.title);
+
+      const nextThread: ConversationThread = {
+        id: activeThreadId,
+        title: keepAiTitle ? existing!.title : deriveThreadTitle(messages),
+        aiTitled: existing?.aiTitled,
+        modelId,
+        messages,
+        createdAt: existing ? existing.createdAt : now,
+        updatedAt: now,
+      };
+
+      const updated =
+        existingIdx >= 0
+          ? prev.map((t, idx) => (idx === existingIdx ? nextThread : t))
+          : [nextThread, ...prev];
+
+      saveConversations(updated);
+      return updated;
+    });
+  }, [messages, activeThreadId, modelId]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, status]);
+
+  // Generate a concise 3–5 word AI conversation title once the first assistant reply completes
+  useEffect(() => {
+    if (status !== "ready" || messages.length < 2) return;
+    const currentThread = threads.find((t) => t.id === activeThreadId);
+    if (currentThread?.aiTitled) return;
+    if (titlingInFlightRef.current.has(activeThreadId)) return;
+
+    const firstUser = messages.find((m) => m.role === "user");
+    const firstAssistant = messages.find((m) => m.role === "assistant");
+    if (!firstUser || !firstAssistant) return;
+
+    const firstUserText = firstUser.parts
+      .filter((p) => p.type === "text")
+      .map((p) => ("text" in p ? p.text : ""))
+      .join("\n");
+    const firstAssistantText = firstAssistant.parts
+      .filter((p) => p.type === "text")
+      .map((p) => ("text" in p ? p.text : ""))
+      .join("\n");
+
+    if (!firstAssistantText.trim()) return;
+
+    const targetThreadId = activeThreadId;
+    titlingInFlightRef.current.add(targetThreadId);
+
+    (async () => {
+      try {
+        const secrets = await decryptSecrets().catch(() => null);
+        if (!secrets?.groqApiKey) return;
+
+        // Pick fastest available model on the key so titling costs ~50 tokens on a separate TPM bucket
+        const fastModel =
+          availableModels.find((m) => /20b|8b|instant|qwen/i.test(m.id))?.id ||
+          modelId;
+
+        let generatedTitle: string | null = null;
+        if (isExtension && !secrets.vercelAppUrl) {
+          generatedTitle = await generateSmartThreadTitle({
+            groqApiKey: secrets.groqApiKey,
+            modelId: fastModel,
+            firstUserText,
+            firstAssistantText,
+          });
+        } else {
+          const endpoint =
+            isExtension && secrets.vercelAppUrl
+              ? `${secrets.vercelAppUrl.replace(/\/$/, "")}/api/title`
+              : "/api/title";
+          const res = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-groq-api-key": secrets.groqApiKey,
+            },
+            body: JSON.stringify({
+              modelId: fastModel,
+              firstUserText,
+              firstAssistantText,
+            }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { title?: string | null };
+            generatedTitle = data.title ?? null;
+          }
+        }
+
+        if (generatedTitle) {
+          setThreads((prev) => {
+            const updated = prev.map((t) =>
+              t.id === targetThreadId
+                ? { ...t, title: generatedTitle!, aiTitled: true }
+                : t
+            );
+            saveConversations(updated);
+            return updated;
+          });
+        }
+      } finally {
+        titlingInFlightRef.current.delete(targetThreadId);
+      }
+    })();
+  }, [status, messages, activeThreadId, threads, availableModels, modelId, isExtension]);
+
+  const hasEncryptedKey = Boolean(envelope?.hasGroqKey);
+  const isKeyReady =
+    hasEncryptedKey && (envelope?.mode === "device" || vaultUnlocked);
+
+  const currentModel =
+    availableModels.find((m) => m.id === modelId) ?? availableModels[0] ?? null;
+
+  async function handleIncomingFiles(fileList: FileList | File[]) {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
+    setLocalError(null);
+    setIsProcessingFiles(true);
+    try {
+      const secrets = await decryptSecrets().catch(() => null);
+      const prepared: PreparedAttachment[] = [];
+      for (const file of files) {
+        const item = await prepareAttachment(file, {
+          groqApiKey: secrets?.groqApiKey,
+        });
+        prepared.push(item);
+      }
+      setAttachments((prev) => [...prev, ...prepared]);
+    } catch (err) {
+      setLocalError(
+        err instanceof Error ? err.message : "Could not attach selected file."
+      );
+    } finally {
+      setIsProcessingFiles(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+    }
+  }
+
+  async function submitPrompt(promptText: string) {
+    const trimmed = promptText.trim();
+    if (!trimmed && attachments.length === 0) return;
+
+    setLocalError(null);
+    clearError();
+
+    if (!hasEncryptedKey || !isKeyReady) {
+      setKeyModalOpen(true);
+      setLocalError(
+        !hasEncryptedKey
+          ? "Insert your Groq API key to load your available models and start chatting."
+          : "Unlock your passphrase-protected key to load your models."
+      );
+      return;
+    }
+
+    if (!currentModel) {
+      setLocalError(
+        isLoadingModels
+          ? "Models are still loading from your Groq account—try again in a moment."
+          : "No active chat models found on your Groq API key. Check model permissions in console.groq.com."
+      );
+      return;
+    }
+
+    const payload = buildMessagePayloadFromAttachments(trimmed, attachments);
+
+    setInput("");
+    setAttachments([]);
+    if (textareaRef.current) {
+      textareaRef.current.style.height = "auto";
+    }
+
+    await sendMessage({
+      text: payload.text,
+      ...(payload.files ? { files: payload.files } : {}),
+    });
+  }
+
+  function handleNewChat() {
+    if (status === "streaming" || status === "submitted") {
+      stop();
+    }
+    setActiveThreadId(makeThreadId());
+    setMessages([]);
+    setLocalError(null);
+    clearError();
+    if (isExtension || window.innerWidth < 1024) {
+      setSidebarOpen(false);
+    }
+  }
+
+  function handleSelectThread(thread: ConversationThread) {
+    if (status === "streaming" || status === "submitted") {
+      stop();
+    }
+    setActiveThreadId(thread.id);
+    if (
+      thread.modelId &&
+      availableModels.some((m) => m.id === thread.modelId)
+    ) {
+      selectModel(thread.modelId);
+    } else if (availableModels[0]) {
+      selectModel(availableModels[0].id);
+    }
+    setMessages(thread.messages);
+    setLocalError(null);
+    clearError();
+    if (isExtension || window.innerWidth < 1024) {
+      setSidebarOpen(false);
+    }
+  }
+
+  function handleDeleteThread(id: string, e: React.MouseEvent) {
+    e.stopPropagation();
+    const updated = threads.filter((t) => t.id !== id);
+    setThreads(updated);
+    saveConversations(updated);
+    if (id === activeThreadId) {
+      setActiveThreadId(makeThreadId());
+      setMessages([]);
+    }
+  }
+
+  const displayedError = localError || error?.message || null;
+
+  return (
+    <TooltipProvider delayDuration={250}>
+      <div className="flex h-screen w-full overflow-hidden bg-background text-foreground">
+        {sidebarOpen && (
+          <div
+            onClick={() => setSidebarOpen(false)}
+            className={`fixed inset-0 z-30 bg-black/45 transition-opacity ${
+              isExtension ? "" : "lg:hidden"
+            }`}
+          />
+        )}
+
+        <aside
+          className={`${
+            sidebarOpen ? "translate-x-0" : "-translate-x-full"
+          } ${
+            isExtension
+              ? "fixed inset-y-0 left-0 z-40 w-64"
+              : "fixed inset-y-0 left-0 z-40 w-64 lg:static lg:z-auto"
+          } ${
+            !sidebarOpen && !isExtension ? "lg:hidden" : ""
+          } flex flex-col border-r border-border bg-sidebar transition-transform duration-200 ease-out`}
+        >
+          <div className="flex items-center justify-between px-3.5 h-13 border-b border-border">
+            <div className="flex items-center gap-2">
+              <KestrelMark className="h-4 w-4 text-primary" />
+              <span className="text-[14px] font-semibold tracking-[-0.01em]">
+                Kestrel
+              </span>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={() => setSidebarOpen(false)}
+              className={isExtension ? "" : "lg:hidden"}
+              aria-label="Close sidebar"
+            >
+              <X className="h-4 w-4" />
+            </Button>
+          </div>
+
+          <div className="p-2.5">
+            <Button
+              type="button"
+              variant="secondary"
+              className="w-full justify-start"
+              onClick={handleNewChat}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              New chat
+            </Button>
+          </div>
+
+          <nav
+            aria-label="Conversation history"
+            className="flex-1 overflow-y-auto px-2 py-1 space-y-0.5"
+          >
+            {threads.length === 0 ? (
+              <p className="px-3 py-6 text-xs text-muted-foreground leading-relaxed">
+                Conversations stay in your browser storage. Start a chat to save
+                it here.
+              </p>
+            ) : (
+              threads.map((thread) => {
+                const active = thread.id === activeThreadId;
+                return (
+                  <div
+                    key={thread.id}
+                    onClick={() => handleSelectThread(thread)}
+                    className={`group flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[13px] transition-colors duration-120 ${
+                      active
+                        ? "bg-accent text-foreground font-medium"
+                        : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                    }`}
+                  >
+                    <span className="truncate">{thread.title}</span>
+                    <button
+                      type="button"
+                      onClick={(e) => handleDeleteThread(thread.id, e)}
+                      className="opacity-0 group-hover:opacity-100 rounded-md p-1 text-muted-foreground hover:text-destructive transition-opacity cursor-pointer"
+                      aria-label={`Delete ${thread.title}`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </nav>
+
+          <div className="border-t border-border px-3.5 py-3 text-xs text-muted-foreground flex items-center justify-between">
+            <span>Local AES-256-GCM vault</span>
+            {availableModels.length > 0 && (
+              <span className="tabular-nums">
+                {availableModels.length} models
+              </span>
+            )}
+          </div>
+        </aside>
+
+        <div
+          className="relative flex flex-1 flex-col min-w-0"
+          onDragOver={(e) => {
+            if (e.dataTransfer?.types?.includes("Files")) {
+              e.preventDefault();
+              setIsDraggingOver(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (e.currentTarget === e.target) {
+              setIsDraggingOver(false);
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDraggingOver(false);
+            if (e.dataTransfer?.files?.length) {
+              handleIncomingFiles(e.dataTransfer.files);
+            }
+          }}
+        >
+          {isDraggingOver && (
+            <div className="pointer-events-none absolute inset-3 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-primary bg-background/85">
+              <div className="text-center space-y-1">
+                <p className="text-sm font-medium text-foreground">
+                  Drop files to attach
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  PDF, code, Markdown, CSV, JSON, text, audio, or images
+                </p>
+              </div>
+            </div>
+          )}
+          <header className="flex items-center justify-between gap-2 h-13 border-b border-border bg-background px-3 sm:px-5 z-20">
+            <div className="flex items-center gap-1 min-w-0">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => setSidebarOpen((v) => !v)}
+                    aria-label="Toggle conversations"
+                  >
+                    <PanelLeft className="h-4 w-4" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>Conversations</TooltipContent>
+              </Tooltip>
+
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    onClick={handleNewChat}
+                    aria-label="New chat"
+                  >
+                    <Plus className="h-4 w-4" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>New chat</TooltipContent>
+              </Tooltip>
+
+              {/* Dynamic API-Key Model Selector — zero hardcoded models */}
+              {!hasEncryptedKey || !isKeyReady ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setKeyModalOpen(true)}
+                  className="text-muted-foreground hover:text-foreground max-w-[195px] sm:max-w-none"
+                >
+                  <span className="truncate">
+                    {!hasEncryptedKey
+                      ? "Add key to load models"
+                      : "Unlock key to load models"}
+                  </span>
+                </Button>
+              ) : isLoadingModels && availableModels.length === 0 ? (
+                <div className="inline-flex items-center gap-1.5 px-2.5 text-xs text-muted-foreground">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>Loading models…</span>
+                </div>
+              ) : (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="gap-1.5 text-foreground font-medium max-w-[195px] sm:max-w-none"
+                    >
+                      <span className="truncate">
+                        {currentModel
+                          ? currentModel.name
+                          : "No chat models enabled"}
+                      </span>
+                      <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent
+                    align="start"
+                    className="w-76 max-h-[68vh] overflow-y-auto"
+                  >
+                    {availableModels.length === 0 ? (
+                      <div className="px-3 py-2.5 text-xs text-muted-foreground">
+                        No active chat models were returned for this API key.
+                      </div>
+                    ) : (
+                      availableModels.map((m) => {
+                        const selected = m.id === (currentModel?.id ?? modelId);
+                        const ctxBadge = formatContextWindow(m.contextWindow);
+                        return (
+                          <DropdownMenuItem
+                            key={m.id}
+                            onSelect={() => selectModel(m.id)}
+                            className="flex items-start justify-between gap-2"
+                          >
+                            <div className="space-y-0.5 min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="font-medium text-foreground truncate">
+                                  {m.name}
+                                </span>
+                                {ctxBadge && (
+                                  <span className="text-[11px] text-muted-foreground tabular-nums shrink-0">
+                                    {ctxBadge}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="font-mono text-[11px] text-muted-foreground truncate">
+                                {m.id} · {m.ownedBy}
+                              </p>
+                            </div>
+                            {selected && (
+                              <Check className="h-3.5 w-3.5 text-primary shrink-0 mt-0.5" />
+                            )}
+                          </DropdownMenuItem>
+                        );
+                      })
+                    )}
+
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      onSelect={(e) => {
+                        e.preventDefault();
+                        handleRefreshModels();
+                      }}
+                      className="flex items-center gap-2 text-xs text-muted-foreground"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${
+                          isLoadingModels ? "animate-spin" : ""
+                        }`}
+                      />
+                      <span>Refresh models from API key</span>
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    onClick={toggleTheme}
+                    aria-label={
+                      theme === "dark"
+                        ? "Switch to warm paper light mode"
+                        : "Switch to warm obsidian dark mode"
+                    }
+                  >
+                    {theme === "dark" ? (
+                      <Sun className="h-4 w-4" />
+                    ) : (
+                      <Moon className="h-4 w-4" />
+                    )}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {theme === "dark" ? "Light paper theme" : "Dark ink theme"}
+                </TooltipContent>
+              </Tooltip>
+
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant={!hasEncryptedKey ? "default" : "secondary"}
+                    size="sm"
+                    onClick={() => setKeyModalOpen(true)}
+                    aria-label="Open Encrypted API Key Vault"
+                  >
+                    {!hasEncryptedKey ? (
+                      <>
+                        <KeyRound className="h-3.5 w-3.5" />
+                        <span>{isExtension ? "Key" : "Insert key"}</span>
+                      </>
+                    ) : !isKeyReady ? (
+                      <>
+                        <Lock className="h-3.5 w-3.5 text-primary" />
+                        <span>Unlock</span>
+                      </>
+                    ) : (
+                      <>
+                        <KeyRound className="h-3.5 w-3.5 text-verified" />
+                        <span className="hidden sm:inline">Encrypted key</span>
+                        <span className="h-1.5 w-1.5 rounded-full bg-verified" />
+                      </>
+                    )}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {!hasEncryptedKey
+                    ? "Encrypt your Groq API key locally"
+                    : !isKeyReady
+                    ? "Passphrase required to unlock key"
+                    : "AES-256-GCM encrypted key active"}
+                </TooltipContent>
+              </Tooltip>
+            </div>
+          </header>
+
+          <main className="flex-1 overflow-y-auto flex flex-col">
+            <MessageList
+              messages={messages}
+              status={status}
+              onRegenerate={() => regenerate()}
+              onQuickPrompt={(prompt) => submitPrompt(prompt)}
+              hasKey={hasEncryptedKey}
+              onOpenKeyModal={() => setKeyModalOpen(true)}
+              onInlineKeySaved={async (nextEnv, secrets) => {
+                setEnvelope(nextEnv);
+                setVaultUnlocked(Boolean(secrets));
+                setLocalError(null);
+                if (secrets?.groqApiKey) {
+                  await syncModelsFromApiKey(secrets.groqApiKey);
+                }
+              }}
+              isExtension={isExtension}
+            />
+            <div ref={bottomRef} className="h-4 shrink-0" />
+          </main>
+
+          {displayedError && (
+            <div className="mx-auto w-full max-w-[44rem] px-4 sm:px-6 pb-2">
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2 text-xs text-destructive">
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  <span className="truncate">{displayedError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalError(null);
+                    clearError();
+                  }}
+                  className="rounded-md p-0.5 hover:bg-destructive/15 cursor-pointer"
+                  aria-label="Dismiss error"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          <footer className="w-full max-w-[44rem] mx-auto px-4 sm:px-6 pb-4 sm:pb-6 pt-1">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitPrompt(input);
+              }}
+              className="rounded-2xl border border-border bg-card transition-colors duration-150 focus-within:border-foreground/30"
+            >
+              {isExtension && includeTabContext && activeTabPreview && (
+                <div className="flex items-center justify-between gap-2 border-b border-border px-3.5 py-1.5 text-xs text-muted-foreground bg-muted/45 rounded-t-2xl">
+                  <span className="truncate">
+                    Reading tab:{" "}
+                    <strong className="font-medium text-foreground">
+                      {activeTabPreview.title}
+                    </strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setIncludeTabContext(false)}
+                    className="text-muted-foreground hover:text-foreground cursor-pointer"
+                    aria-label="Stop sharing active tab"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {/* Pending File / Image / Audio Attachments Row */}
+              {(attachments.length > 0 || isProcessingFiles) && (
+                <div className="flex items-center gap-2 overflow-x-auto px-3.5 pt-3 pb-1">
+                  {attachments.map((att) => (
+                    <div
+                      key={att.id}
+                      className="group relative flex items-center gap-2 rounded-xl border border-border bg-secondary/70 px-2.5 py-1.5 text-xs shrink-0"
+                    >
+                      {att.kind === "image" && att.imageDataUrl ? (
+                        <img
+                          src={att.imageDataUrl}
+                          alt={att.name}
+                          className="h-8 w-8 rounded-lg object-cover border border-border"
+                        />
+                      ) : att.kind === "audio" ? (
+                        <Mic className="h-3.5 w-3.5 text-primary shrink-0" />
+                      ) : att.kind === "code" ? (
+                        <FileCode2 className="h-3.5 w-3.5 text-primary shrink-0" />
+                      ) : (
+                        <FileText className="h-3.5 w-3.5 text-primary shrink-0" />
+                      )}
+
+                      <div className="min-w-0 max-w-[150px]">
+                        <div className="font-medium text-foreground truncate">
+                          {att.name}
+                        </div>
+                        <div className="text-[10.5px] text-muted-foreground truncate">
+                          {att.metaLabel}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAttachments((prev) =>
+                            prev.filter((item) => item.id !== att.id)
+                          )
+                        }
+                        className="rounded-md p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+                        aria-label={`Remove ${att.name}`}
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+
+                  {isProcessingFiles && (
+                    <div className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-secondary/50 px-3 py-2 text-xs text-muted-foreground shrink-0">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+                      <span>Reading file…</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept=".pdf,.txt,.md,.markdown,.json,.jsonl,.csv,.tsv,.yaml,.yml,.toml,.xml,.html,.css,.scss,.ts,.tsx,.js,.jsx,.mjs,.py,.rb,.go,.rs,.java,.kt,.swift,.c,.cpp,.h,.cs,.php,.sql,.sh,.log,.svg,image/*,audio/*"
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files?.length) {
+                    handleIncomingFiles(e.target.files);
+                  }
+                }}
+              />
+
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={input}
+                onPaste={(e) => {
+                  const files = e.clipboardData?.files;
+                  if (files && files.length > 0) {
+                    e.preventDefault();
+                    handleIncomingFiles(files);
+                  }
+                }}
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  e.target.style.height = "auto";
+                  e.target.style.height = `${Math.min(
+                    e.target.scrollHeight,
+                    180
+                  )}px`;
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    if (
+                      status !== "streaming" &&
+                      status !== "submitted" &&
+                      !isProcessingFiles
+                    ) {
+                      submitPrompt(input);
+                    }
+                  }
+                }}
+                placeholder={
+                  hasEncryptedKey
+                    ? currentModel
+                      ? `Message ${currentModel.name}, or drop a file…`
+                      : "Reply to Kestrel…"
+                    : "Insert your Groq API key first, then ask anything…"
+                }
+                aria-label="Message Kestrel"
+                className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14.5px] text-foreground placeholder:text-muted-foreground focus:outline-none max-h-44 leading-relaxed"
+              />
+
+              <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        disabled={isProcessingFiles}
+                        aria-label="Attach PDF, code, text, audio, or image"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-border bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground transition-colors duration-150 cursor-pointer disabled:opacity-50"
+                      >
+                        <Paperclip className="h-3.5 w-3.5" />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      Attach PDF, code, CSV, audio, or image
+                    </TooltipContent>
+                  </Tooltip>
+
+                  <button
+                    type="button"
+                    onClick={() => setWebSearchEnabled((v) => !v)}
+                    aria-pressed={webSearchEnabled}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors duration-150 cursor-pointer ${
+                      webSearchEnabled
+                        ? "border-primary/35 bg-primary/12 text-primary"
+                        : "border-border bg-transparent text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    <Globe className="h-3.5 w-3.5" />
+                    <span>Live search</span>
+                  </button>
+
+                  {isExtension && (
+                    <button
+                      type="button"
+                      onClick={() => setIncludeTabContext((v) => !v)}
+                      aria-pressed={includeTabContext}
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors duration-150 cursor-pointer ${
+                        includeTabContext
+                          ? "border-primary/35 bg-primary/12 text-primary"
+                          : "border-border bg-transparent text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <FileText className="h-3.5 w-3.5" />
+                      <span>Read active tab</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center">
+                  {status === "streaming" || status === "submitted" ? (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="icon"
+                      onClick={() => stop()}
+                      aria-label="Stop generating"
+                    >
+                      <Square className="h-3.5 w-3.5 fill-current" />
+                    </Button>
+                  ) : (
+                    <Button
+                      type="submit"
+                      size="icon"
+                      disabled={
+                        (!input.trim() && attachments.length === 0) ||
+                        isProcessingFiles
+                      }
+                      aria-label="Send message"
+                    >
+                      <ArrowUp className="h-4 w-4 stroke-[2.25]" />
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </form>
+          </footer>
+        </div>
+
+        <KeyVaultModal
+          isOpen={keyModalOpen}
+          onClose={() => setKeyModalOpen(false)}
+          envelope={envelope}
+          isUnlocked={vaultUnlocked}
+          isExtension={isExtension}
+          onVaultUpdated={async (nextEnvelope, secrets) => {
+            setEnvelope(nextEnvelope);
+            setVaultUnlocked(Boolean(secrets));
+            if (secrets?.groqApiKey) {
+              setLocalError(null);
+              await syncModelsFromApiKey(secrets.groqApiKey);
+            } else {
+              setAvailableModels([]);
+              setModelId("");
+            }
+          }}
+        />
+      </div>
+    </TooltipProvider>
+  );
+}
