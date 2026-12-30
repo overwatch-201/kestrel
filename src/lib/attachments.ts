@@ -74,6 +74,7 @@ const AUDIO_EXTENSIONS = new Set([
   "wav",
   "m4a",
   "ogg",
+  "opus",
   "webm",
   "flac",
   "mpeg",

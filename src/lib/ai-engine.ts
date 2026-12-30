@@ -1,4 +1,5 @@
 import { createGroq } from "@ai-sdk/groq";
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import {
   convertToModelMessages,
   createUIMessageStreamResponse,
@@ -14,7 +15,7 @@ import {
 } from "ai";
 import { z } from "zod";
 import { executeLiveWebSearch, readWebpageContent } from "./live-search";
-import { fetchModelsForApiKey } from "./models";
+import { fetchModelsForKeys, parseCompositeModelId } from "./models";
 import { compactMessagesForGroqBudget } from "./token-budget";
 
 export interface PageContextPayload {
@@ -26,6 +27,8 @@ export interface PageContextPayload {
 export interface RunChatStreamParams {
   messages: UIMessage[];
   groqApiKey: string;
+  openrouterApiKey?: string;
+  customSystemPrompt?: string;
   tavilyApiKey?: string;
   modelId?: string;
   webSearchEnabled?: boolean;
@@ -64,13 +67,22 @@ function stripToolPartsFromUIMessages(messages: UIMessage[]): UIMessage[] {
 function buildSystemPrompt(options: {
   webSearchEnabled: boolean;
   pageContext?: PageContextPayload | null;
+  customSystemPrompt?: string;
 }): string {
   const lines = [
-    `You are Kestrel, a swift, thoughtful, and deeply capable personal AI assistant powered by Groq LPU inference and Vercel AI SDK.`,
+    `You are Kestrel, a swift, thoughtful, and deeply capable personal AI assistant.`,
     `Style guidelines:`,
-    `- Be clear, direct, well-structured, and genuinely helpful—combining Claude's editorial clarity with ChatGPT's versatility.`,
+    `- Be clear, direct, objective, and genuinely helpful—combining editorial clarity with practical depth.`,
     `- Format responses with clean Markdown: concise headings, bullet lists, tables when comparing options, and syntax-tagged code blocks.`,
   ];
+
+  if (options.customSystemPrompt?.trim()) {
+    lines.push(
+      ``,
+      `User Custom Instructions:`,
+      options.customSystemPrompt.trim()
+    );
+  }
 
   if (options.webSearchEnabled) {
     lines.push(
@@ -255,51 +267,94 @@ function shouldEnableSearchForTurn(
 export async function runChatStream({
   messages,
   groqApiKey,
+  openrouterApiKey,
+  customSystemPrompt,
   tavilyApiKey,
   modelId,
   webSearchEnabled = true,
   pageContext,
   abortSignal,
 }: RunChatStreamParams): Promise<Response> {
-  const trimmedKey = groqApiKey.trim();
-  if (!trimmedKey) {
+  const trimmedGroqKey = groqApiKey?.trim() || "";
+  const trimmedOpenRouterKey = openrouterApiKey?.trim() || "";
+
+  if (!trimmedGroqKey && !trimmedOpenRouterKey) {
     return Response.json(
       {
         error:
-          "Missing Groq API key. Click the Key icon in the top bar to encrypt and save your key.",
+          "Missing API key. Click the Key icon in the top bar to encrypt and save your Groq or OpenRouter key.",
       },
       { status: 401 }
     );
   }
 
-  let selectedModel = modelId?.trim() || "";
-  if (!selectedModel) {
-    const liveModels = await fetchModelsForApiKey(trimmedKey);
+  let selectedComposite = modelId?.trim() || "";
+  if (!selectedComposite) {
+    const liveModels = await fetchModelsForKeys({
+      groqApiKey: trimmedGroqKey,
+      openrouterApiKey: trimmedOpenRouterKey,
+    });
     if (liveModels.length === 0) {
       return Response.json(
         {
           error:
-            "No active chat models were found on this Groq API key. Check your model permissions in console.groq.com.",
+            "No active chat models were found for your API key. Check your model permissions.",
         },
         { status: 400 }
       );
     }
-    selectedModel = liveModels[0].id;
+    selectedComposite = liveModels[0].id;
   }
 
-  const groq = createGroq({
-    apiKey: trimmedKey,
-  });
+  const { provider, rawModelId } = parseCompositeModelId(selectedComposite);
 
-  const budgetedMessages = compactMessagesForGroqBudget(
-    messages,
-    selectedModel
-  );
+  if (provider === "openrouter" && !trimmedOpenRouterKey) {
+    return Response.json(
+      {
+        error:
+          "OpenRouter API key is required for this model. Add it in the Encrypted Key Vault or pick a Groq model.",
+      },
+      { status: 401 }
+    );
+  }
+  if (provider === "groq" && !trimmedGroqKey) {
+    return Response.json(
+      {
+        error:
+          "Groq API key is required for this model. Add it in the Encrypted Key Vault or pick an OpenRouter model.",
+      },
+      { status: 401 }
+    );
+  }
+
+  const groq = trimmedGroqKey ? createGroq({ apiKey: trimmedGroqKey }) : null;
+  const openrouter = trimmedOpenRouterKey
+    ? createOpenAICompatible({
+        name: "openrouter",
+        baseURL: "https://openrouter.ai/api/v1",
+        apiKey: trimmedOpenRouterKey,
+        headers: {
+          "HTTP-Referer": "https://kestrel-woad-nu.vercel.app",
+          "X-Title": "Kestrel Personal AI",
+        },
+      })
+    : null;
+
+  const languageModel =
+    provider === "openrouter"
+      ? openrouter!(rawModelId)
+      : groq!(rawModelId);
+
+  // Only enforce strict 8k TPM compaction on Groq; OpenRouter models normally support full 32k-128k prompts
+  const budgetedMessages =
+    provider === "groq"
+      ? compactMessagesForGroqBudget(messages, rawModelId)
+      : messages;
 
   const gatheredEvidence: string[] = [];
   const canAttemptTools =
     shouldEnableSearchForTurn(messages, webSearchEnabled) &&
-    !modelsWithoutToolSupport.has(selectedModel);
+    !modelsWithoutToolSupport.has(selectedComposite);
   const tools = canAttemptTools
     ? createLiveSearchTools(tavilyApiKey, gatheredEvidence)
     : undefined;
@@ -326,19 +381,24 @@ export async function runChatStream({
     }
 
     return streamText({
-      model: groq(selectedModel),
+      model: languageModel,
       maxRetries: 1,
       system: buildSystemPrompt({
         webSearchEnabled: Boolean(activeTools),
         pageContext,
+        customSystemPrompt,
       }),
       messages: modelMessages,
       ...(activeTools ? { tools: activeTools, stopWhen: stepCountIs(3) } : {}),
-      providerOptions: {
-        groq: {
-          strictJsonSchema: false,
-        },
-      },
+      ...(provider === "groq"
+        ? {
+            providerOptions: {
+              groq: {
+                strictJsonSchema: false,
+              },
+            },
+          }
+        : {}),
       experimental_transform: smoothStream({ chunking: "word" }),
       abortSignal,
     });
@@ -362,7 +422,7 @@ export async function runChatStream({
             Boolean(tools) &&
             isToolUnsupportedError(part.error)
           ) {
-            modelsWithoutToolSupport.add(selectedModel);
+            modelsWithoutToolSupport.add(selectedComposite);
             const fallbackResult = await startModelStream(false);
             for await (const fbPart of fallbackResult.stream as AsyncIterable<
               TextStreamPart<ToolSet>
@@ -413,7 +473,7 @@ export async function runChatStream({
         controller.close();
       } catch (err) {
         if (!emittedContent && Boolean(tools) && isToolUnsupportedError(err)) {
-          modelsWithoutToolSupport.add(selectedModel);
+          modelsWithoutToolSupport.add(selectedComposite);
           try {
             const fallbackResult = await startModelStream(false);
             for await (const fbPart of fallbackResult.stream as AsyncIterable<
@@ -455,14 +515,14 @@ export async function runChatStream({
               err.message
             )
           ) {
-            return `Model "${selectedModel}" is no longer enabled on your Groq API key. Open the model menu and click Refresh models.`;
+            return `Model "${rawModelId}" is no longer enabled on your API key. Open the model menu and click Refresh models.`;
           }
           if (
             /image|vision|content must be a string|multimodal|unsupported.*media/i.test(
               err.message
             )
           ) {
-            return `Model "${selectedModel}" is text-only and does not accept image pixels. Switch to a vision-capable model or upload PDFs, code, text, CSV, JSON, or audio instead.`;
+            return `Model "${rawModelId}" is text-only and does not accept image pixels. Switch to a vision-capable model or upload PDFs, code, text, CSV, JSON, or audio instead.`;
           }
           if (
             /rate_limit|tokens per minute|TPM|Request too large/i.test(

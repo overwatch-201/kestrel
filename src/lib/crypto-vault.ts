@@ -17,6 +17,8 @@ export type VaultMode = "device" | "passphrase";
 
 export interface StoredSecrets {
   groqApiKey: string;
+  openrouterApiKey?: string;
+  customSystemPrompt?: string;
   tavilyApiKey?: string;
   vercelAppUrl?: string;
 }
@@ -28,6 +30,7 @@ export interface EncryptedVaultEnvelope {
   ciphertext: string; // base64 AES-GCM ciphertext + 128-bit auth tag
   salt?: string; // base64 16-byte salt (passphrase mode only)
   hasGroqKey: boolean;
+  hasOpenRouterKey?: boolean;
   hasTavilyKey: boolean;
   updatedAt: number;
 }
@@ -227,13 +230,15 @@ export async function encryptAndSaveSecrets(
   options: { mode: VaultMode; passphrase?: string }
 ): Promise<EncryptedVaultEnvelope> {
   const cleanSecrets: StoredSecrets = {
-    groqApiKey: secrets.groqApiKey.trim(),
+    groqApiKey: secrets.groqApiKey?.trim() || "",
+    openrouterApiKey: secrets.openrouterApiKey?.trim() || undefined,
+    customSystemPrompt: secrets.customSystemPrompt?.trim() || undefined,
     tavilyApiKey: secrets.tavilyApiKey?.trim() || undefined,
     vercelAppUrl: secrets.vercelAppUrl?.trim() || undefined,
   };
 
-  if (!cleanSecrets.groqApiKey) {
-    throw new Error("A valid Groq API key is required.");
+  if (!cleanSecrets.groqApiKey && !cleanSecrets.openrouterApiKey) {
+    throw new Error("Provide at least a Groq API key or an OpenRouter API key.");
   }
 
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -267,6 +272,7 @@ export async function encryptAndSaveSecrets(
     ciphertext: bytesToBase64(new Uint8Array(encryptedBuffer)),
     ...(saltB64 ? { salt: saltB64 } : {}),
     hasGroqKey: Boolean(cleanSecrets.groqApiKey),
+    hasOpenRouterKey: Boolean(cleanSecrets.openrouterApiKey),
     hasTavilyKey: Boolean(cleanSecrets.tavilyApiKey),
     updatedAt: Date.now(),
   };

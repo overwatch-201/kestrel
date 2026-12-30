@@ -1,6 +1,7 @@
 import { createGroq } from "@ai-sdk/groq";
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { generateText } from "ai";
-import { fetchModelsForApiKey } from "./models";
+import { fetchModelsForKeys, parseCompositeModelId } from "./models";
 
 const ATTACHMENT_STRIP_RE =
   /<attachment\s+name="([^"]+)"\s+meta="([^"]+)">[\s\S]*?<\/attachment>/g;
@@ -21,27 +22,31 @@ export function extractCleanSummarySeed(userRawText: string): {
   return { attachmentNames, cleanPrompt };
 }
 
-/**
- * Generates a concise 3–5 word conversation title (like Claude & ChatGPT) using minimal tokens (~55 tokens).
- */
 export async function generateSmartThreadTitle(params: {
-  groqApiKey: string;
+  groqApiKey?: string;
+  openrouterApiKey?: string;
   modelId?: string;
   firstUserText: string;
   firstAssistantText?: string;
 }): Promise<string | null> {
-  const apiKey = params.groqApiKey.trim();
-  if (!apiKey) return null;
+  const groqKey = params.groqApiKey?.trim() || "";
+  const openrouterKey = params.openrouterApiKey?.trim() || "";
+  if (!groqKey && !openrouterKey) return null;
 
-  let targetModel = params.modelId?.trim() || "";
-  if (!targetModel) {
-    const models = await fetchModelsForApiKey(apiKey);
-    // Prefer a fast lightweight model if present on the key
+  let targetComposite = params.modelId?.trim() || "";
+  if (!targetComposite) {
+    const models = await fetchModelsForKeys({
+      groqApiKey: groqKey,
+      openrouterApiKey: openrouterKey,
+    });
     const fast =
-      models.find((m) => /20b|8b|instant/i.test(m.id)) ?? models[0];
+      models.find((m) => /20b|8b|instant|qwen/i.test(m.rawModelId)) ??
+      models[0];
     if (!fast) return null;
-    targetModel = fast.id;
+    targetComposite = fast.id;
   }
+
+  const { provider, rawModelId } = parseCompositeModelId(targetComposite);
 
   const { attachmentNames, cleanPrompt } = extractCleanSummarySeed(
     params.firstUserText
@@ -64,16 +69,32 @@ export async function generateSmartThreadTitle(params: {
 
   if (!seedLines) return null;
 
-  const groq = createGroq({ apiKey });
+  const model =
+    provider === "openrouter" && openrouterKey
+      ? createOpenAICompatible({
+          name: "openrouter",
+          baseURL: "https://openrouter.ai/api/v1",
+          apiKey: openrouterKey,
+        })(rawModelId)
+      : groqKey
+      ? createGroq({ apiKey: groqKey })(rawModelId)
+      : null;
+
+  if (!model) return null;
+
   const { text } = await generateText({
-    model: groq(targetModel),
+    model,
     maxRetries: 0,
     maxOutputTokens: 240,
-    providerOptions: {
-      groq: {
-        reasoningEffort: "low",
-      },
-    },
+    ...(provider === "groq"
+      ? {
+          providerOptions: {
+            groq: {
+              reasoningEffort: "low",
+            },
+          },
+        }
+      : {}),
     system:
       "Write a concise, specific 3 to 5 word title for this conversation. Output ONLY the plain title words—no quotes, no trailing period, no markdown, no XML tags.",
     prompt: seedLines,

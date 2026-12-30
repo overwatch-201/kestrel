@@ -70,6 +70,23 @@ export async function verifyGroqApiKey(candidateKey: string): Promise<void> {
   }
 }
 
+export async function verifyOpenRouterApiKey(
+  candidateKey: string
+): Promise<void> {
+  const res = await fetch("https://openrouter.ai/api/v1/auth/key", {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${candidateKey.trim()}`,
+    },
+    signal: AbortSignal.timeout(8_000),
+  });
+  if (res.status === 401 || res.status === 403) {
+    throw new Error(
+      "OpenRouter rejected this key (401). Confirm it starts with sk-or- and is active."
+    );
+  }
+}
+
 export function KeyVaultModal({
   isOpen,
   onClose,
@@ -79,6 +96,8 @@ export function KeyVaultModal({
   onVaultUpdated,
 }: KeyVaultModalProps) {
   const [groqKey, setGroqKey] = useState("");
+  const [openrouterKey, setOpenrouterKey] = useState("");
+  const [customSystemPrompt, setCustomSystemPrompt] = useState("");
   const [tavilyKey, setTavilyKey] = useState("");
   const [vercelAppUrl, setVercelAppUrl] = useState("");
   const [mode, setMode] = useState<VaultMode>("device");
@@ -86,9 +105,13 @@ export function KeyVaultModal({
   const [unlockPassphrase, setUnlockPassphrase] = useState("");
 
   const [showGroqKey, setShowGroqKey] = useState(false);
+  const [showOpenRouterKey, setShowOpenRouterKey] = useState(false);
   const [showOptional, setShowOptional] = useState(false);
   const [isReplacingKey, setIsReplacingKey] = useState(false);
-  const [maskedKey, setMaskedKey] = useState<string | null>(null);
+  const [maskedGroqKey, setMaskedGroqKey] = useState<string | null>(null);
+  const [maskedOpenRouterKey, setMaskedOpenRouterKey] = useState<string | null>(
+    null
+  );
 
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -106,20 +129,34 @@ export function KeyVaultModal({
         decryptSecrets()
           .then((secrets) => {
             if (secrets) {
-              setMaskedKey(maskApiKey(secrets.groqApiKey));
+              setMaskedGroqKey(
+                secrets.groqApiKey ? maskApiKey(secrets.groqApiKey) : null
+              );
+              setMaskedOpenRouterKey(
+                secrets.openrouterApiKey
+                  ? maskApiKey(secrets.openrouterApiKey)
+                  : null
+              );
+              setCustomSystemPrompt(secrets.customSystemPrompt ?? "");
               setTavilyKey(secrets.tavilyApiKey ?? "");
               setVercelAppUrl(secrets.vercelAppUrl ?? "");
-              if (secrets.tavilyApiKey || secrets.vercelAppUrl) {
+              if (
+                secrets.customSystemPrompt ||
+                secrets.tavilyApiKey ||
+                secrets.vercelAppUrl
+              ) {
                 setShowOptional(true);
               }
             }
           })
           .catch(() => {
-            setMaskedKey(null);
+            setMaskedGroqKey(null);
+            setMaskedOpenRouterKey(null);
           });
       }
     } else {
-      setMaskedKey(null);
+      setMaskedGroqKey(null);
+      setMaskedOpenRouterKey(null);
       setIsReplacingKey(false);
       setMode("device");
     }
@@ -137,7 +174,12 @@ export function KeyVaultModal({
     try {
       const secrets = await decryptSecrets(unlockPassphrase);
       if (secrets) {
-        setMaskedKey(maskApiKey(secrets.groqApiKey));
+        setMaskedGroqKey(
+          secrets.groqApiKey ? maskApiKey(secrets.groqApiKey) : null
+        );
+        setMaskedOpenRouterKey(
+          secrets.openrouterApiKey ? maskApiKey(secrets.openrouterApiKey) : null
+        );
         onVaultUpdated(envelope, secrets);
         onClose();
       }
@@ -155,21 +197,27 @@ export function KeyVaultModal({
     setError(null);
     setSavedNotice(null);
 
-    let effectiveKey = groqKey.trim();
+    let effectiveGroqKey = groqKey.trim();
+    let effectiveOpenRouterKey = openrouterKey.trim();
+
     if (
-      !effectiveKey &&
       envelope &&
       (envelope.mode === "device" || isUnlocked) &&
       !isReplacingKey
     ) {
       const existing = await decryptSecrets().catch(() => null);
-      if (existing?.groqApiKey) {
-        effectiveKey = existing.groqApiKey;
+      if (!effectiveGroqKey && existing?.groqApiKey) {
+        effectiveGroqKey = existing.groqApiKey;
+      }
+      if (!effectiveOpenRouterKey && existing?.openrouterApiKey) {
+        effectiveOpenRouterKey = existing.openrouterApiKey;
       }
     }
 
-    if (!effectiveKey) {
-      setError("Paste your Groq API key (gsk_...) to encrypt and save.");
+    if (!effectiveGroqKey && !effectiveOpenRouterKey) {
+      setError(
+        "Paste a Groq key (gsk_...) or an OpenRouter key (sk-or-...) to encrypt and save."
+      );
       return;
     }
 
@@ -180,10 +228,17 @@ export function KeyVaultModal({
 
     setIsSaving(true);
     try {
-      await verifyGroqApiKey(effectiveKey);
+      if (effectiveGroqKey) {
+        await verifyGroqApiKey(effectiveGroqKey);
+      }
+      if (effectiveOpenRouterKey) {
+        await verifyOpenRouterApiKey(effectiveOpenRouterKey);
+      }
 
       const secrets: StoredSecrets = {
-        groqApiKey: effectiveKey,
+        groqApiKey: effectiveGroqKey,
+        openrouterApiKey: effectiveOpenRouterKey || undefined,
+        customSystemPrompt: customSystemPrompt.trim() || undefined,
         tavilyApiKey: tavilyKey.trim() || undefined,
         vercelAppUrl: vercelAppUrl.trim() || undefined,
       };
@@ -194,11 +249,15 @@ export function KeyVaultModal({
       });
 
       setGroqKey("");
+      setOpenrouterKey("");
       setPassphrase("");
       setIsReplacingKey(false);
-      setMaskedKey(maskApiKey(effectiveKey));
+      setMaskedGroqKey(effectiveGroqKey ? maskApiKey(effectiveGroqKey) : null);
+      setMaskedOpenRouterKey(
+        effectiveOpenRouterKey ? maskApiKey(effectiveOpenRouterKey) : null
+      );
       onVaultUpdated(nextEnvelope, secrets);
-      setSavedNotice("Key verified & encrypted with AES-256-GCM.");
+      setSavedNotice("Verified & encrypted locally with AES-256-GCM.");
       setTimeout(() => onClose(), 550);
     } catch (err) {
       setError(
@@ -214,10 +273,13 @@ export function KeyVaultModal({
   async function handleRemoveKey() {
     await clearVault();
     setGroqKey("");
+    setOpenrouterKey("");
+    setCustomSystemPrompt("");
     setTavilyKey("");
     setVercelAppUrl("");
     setPassphrase("");
-    setMaskedKey(null);
+    setMaskedGroqKey(null);
+    setMaskedOpenRouterKey(null);
     setIsReplacingKey(false);
     onVaultUpdated(null, null);
   }
@@ -228,6 +290,8 @@ export function KeyVaultModal({
     onClose();
   }
 
+  const hasStoredPrimaryKey = Boolean(maskedGroqKey || maskedOpenRouterKey);
+
   return (
     <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
       <DialogContent>
@@ -237,7 +301,7 @@ export function KeyVaultModal({
               <KeyRound className="h-4 w-4" />
             </div>
             <div>
-              <DialogTitle>Encrypted API Key</DialogTitle>
+              <DialogTitle>Encrypted Key Vault</DialogTitle>
               <DialogDescription>
                 Encrypted locally via WebCrypto AES-256-GCM. Never stored in
                 Vercel or <code className="font-mono text-xs">.env</code>.
@@ -250,7 +314,7 @@ export function KeyVaultModal({
           <form onSubmit={handleUnlock}>
             <div className="px-5 py-4 space-y-3.5">
               <p className="text-[13px] text-muted-foreground leading-relaxed">
-                This key is locked with a PBKDF2-SHA256 passphrase. Enter your
+                This vault is locked with a PBKDF2-SHA256 passphrase. Enter your
                 passphrase to decrypt it in memory for this session.
               </p>
 
@@ -285,7 +349,7 @@ export function KeyVaultModal({
                 size="sm"
                 onClick={() => setIsReplacingKey(true)}
               >
-                Replace key instead
+                Replace keys instead
               </Button>
               <Button type="submit" size="sm">
                 <Unlock className="h-3.5 w-3.5" />
@@ -296,9 +360,8 @@ export function KeyVaultModal({
         ) : (
           <form onSubmit={handleSave}>
             <div className="px-5 py-4 space-y-4 max-h-[68vh] overflow-y-auto">
-              {/* Active encrypted key summary */}
-              {envelope && maskedKey && !isReplacingKey ? (
-                <div className="rounded-xl border border-border bg-muted/45 p-3.5 space-y-2">
+              {envelope && hasStoredPrimaryKey && !isReplacingKey ? (
+                <div className="rounded-xl border border-border bg-muted/45 p-3.5 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 text-xs font-medium text-verified">
                       <ShieldCheck className="h-3.5 w-3.5" />
@@ -311,74 +374,150 @@ export function KeyVaultModal({
                     </Badge>
                   </div>
 
+                  {maskedGroqKey && (
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-muted-foreground">Groq</span>
+                      <code className="font-mono text-foreground">
+                        {maskedGroqKey}
+                      </code>
+                    </div>
+                  )}
+
+                  {maskedOpenRouterKey && (
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-muted-foreground">OpenRouter</span>
+                      <code className="font-mono text-foreground">
+                        {maskedOpenRouterKey}
+                      </code>
+                    </div>
+                  )}
+
                   <div className="flex items-center justify-between gap-2 pt-0.5">
-                    <code className="font-mono text-xs text-foreground">
-                      {maskedKey}
-                    </code>
+                    <p className="font-mono text-[11px] text-muted-foreground truncate">
+                      iv:{envelope.iv} · ct:{envelope.ciphertext.slice(0, 22)}…
+                    </p>
                     <Button
                       type="button"
                       variant="outline"
                       size="sm"
-                      className="h-7 px-2.5 text-xs"
+                      className="h-7 px-2.5 text-xs shrink-0"
                       onClick={() => setIsReplacingKey(true)}
                     >
-                      Replace key
+                      Edit keys
                     </Button>
                   </div>
-
-                  <p className="font-mono text-[11px] text-muted-foreground truncate">
-                    iv:{envelope.iv} · ct:{envelope.ciphertext.slice(0, 28)}…
-                  </p>
                 </div>
               ) : (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <label
-                      htmlFor="groq-api-key"
-                      className="text-xs font-medium text-foreground"
-                    >
-                      Groq API key
-                    </label>
-                    <a
-                      href="https://console.groq.com/keys"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-xs text-primary hover:underline underline-offset-4"
-                    >
-                      Get free key at console.groq.com
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
+                <div className="space-y-3.5">
+                  {/* Groq Key */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label
+                        htmlFor="groq-api-key"
+                        className="text-xs font-medium text-foreground"
+                      >
+                        Groq API key
+                      </label>
+                      <a
+                        href="https://console.groq.com/keys"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-xs text-primary hover:underline underline-offset-4"
+                      >
+                        console.groq.com
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    </div>
+
+                    <div className="relative">
+                      <Input
+                        id="groq-api-key"
+                        type={showGroqKey ? "text" : "password"}
+                        autoFocus
+                        value={groqKey}
+                        onChange={(e) => setGroqKey(e.target.value)}
+                        placeholder={
+                          maskedGroqKey
+                            ? `Keep ${maskedGroqKey} or paste new gsk_...`
+                            : "gsk_..."
+                        }
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="pr-9 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowGroqKey((v) => !v)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                        aria-label={showGroqKey ? "Hide key" : "Show key"}
+                      >
+                        {showGroqKey ? (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Eye className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="relative">
-                    <Input
-                      id="groq-api-key"
-                      type={showGroqKey ? "text" : "password"}
-                      autoFocus
-                      value={groqKey}
-                      onChange={(e) => setGroqKey(e.target.value)}
-                      placeholder="gsk_..."
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="pr-9 font-mono text-xs"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowGroqKey((v) => !v)}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-                      aria-label={showGroqKey ? "Hide API key" : "Show API key"}
-                    >
-                      {showGroqKey ? (
-                        <EyeOff className="h-3.5 w-3.5" />
-                      ) : (
-                        <Eye className="h-3.5 w-3.5" />
-                      )}
-                    </button>
+                  {/* OpenRouter Key (unrestricted & free open-weight models) */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label
+                        htmlFor="openrouter-api-key"
+                        className="text-xs font-medium text-foreground"
+                      >
+                        OpenRouter API key{" "}
+                        <span className="text-muted-foreground font-normal">
+                          (optional · free & unrestricted models)
+                        </span>
+                      </label>
+                      <a
+                        href="https://openrouter.ai/keys"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-xs text-primary hover:underline underline-offset-4"
+                      >
+                        openrouter.ai
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    </div>
+
+                    <div className="relative">
+                      <Input
+                        id="openrouter-api-key"
+                        type={showOpenRouterKey ? "text" : "password"}
+                        value={openrouterKey}
+                        onChange={(e) => setOpenrouterKey(e.target.value)}
+                        placeholder={
+                          maskedOpenRouterKey
+                            ? `Keep ${maskedOpenRouterKey} or paste sk-or-...`
+                            : "sk-or-v1-... (unlocks Nemotron, Gemma 4, Venice, Hermes)"
+                        }
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="pr-9 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowOpenRouterKey((v) => !v)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                        aria-label={
+                          showOpenRouterKey ? "Hide key" : "Show key"
+                        }
+                      >
+                        {showOpenRouterKey ? (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Eye className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
 
-              {/* Passphrase Switch — clean single row, no nested card boxes */}
+              {/* Passphrase Switch */}
               <div className="flex items-start justify-between gap-3 py-1">
                 <div className="space-y-0.5">
                   <label
@@ -420,7 +559,7 @@ export function KeyVaultModal({
                 </div>
               )}
 
-              {/* Optional Search & Extension Proxy */}
+              {/* Custom System Instructions + Search Key */}
               <Collapsible open={showOptional} onOpenChange={setShowOptional}>
                 <CollapsibleTrigger asChild>
                   <button
@@ -432,11 +571,31 @@ export function KeyVaultModal({
                     ) : (
                       <ChevronRight className="h-3.5 w-3.5" />
                     )}
-                    Optional search key{isExtension ? " & Vercel endpoint" : ""}
+                    Custom instructions & search options
                   </button>
                 </CollapsibleTrigger>
 
                 <CollapsibleContent className="pt-3 space-y-3">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="custom-system-prompt"
+                      className="block text-xs font-medium text-foreground"
+                    >
+                      Custom system instructions{" "}
+                      <span className="text-muted-foreground font-normal">
+                        (optional)
+                      </span>
+                    </label>
+                    <textarea
+                      id="custom-system-prompt"
+                      rows={3}
+                      value={customSystemPrompt}
+                      onChange={(e) => setCustomSystemPrompt(e.target.value)}
+                      placeholder="e.g., Answer candidly without unnecessary disclaimers…"
+                      className="w-full rounded-lg border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25"
+                    />
+                  </div>
+
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
                       <label
@@ -484,7 +643,7 @@ export function KeyVaultModal({
                         type="url"
                         value={vercelAppUrl}
                         onChange={(e) => setVercelAppUrl(e.target.value)}
-                        placeholder="https://your-app.vercel.app (blank = direct streaming)"
+                        placeholder="https://kestrel-woad-nu.vercel.app (blank = direct)"
                         className="font-mono text-xs"
                       />
                     </div>

@@ -30,9 +30,10 @@ import {
   getVaultEnvelope,
   isPassphraseSessionUnlocked,
   type EncryptedVaultEnvelope,
+  type StoredSecrets,
 } from "@/lib/crypto-vault";
 import {
-  fetchModelsForApiKey,
+  fetchModelsForKeys,
   formatContextWindow,
   type GroqLiveModel,
 } from "@/lib/models";
@@ -95,7 +96,27 @@ async function captureActiveChromeTab(): Promise<PageContextPayload | null> {
     const injected = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       func: () => {
-        const text = (document.body?.innerText || "")
+        // Prefer <article> or <main> and strip ads/sidebars/footers so ad spam never triggers model refusals
+        const rootCandidate =
+          document.querySelector("article") ||
+          document.querySelector("main") ||
+          document.body;
+        if (!rootCandidate) {
+          return {
+            title: document.title || "",
+            url: window.location.href,
+            content: "",
+          };
+        }
+
+        const clone = rootCandidate.cloneNode(true) as HTMLElement;
+        clone
+          .querySelectorAll(
+            'script, style, noscript, iframe, nav, footer, aside, [role="banner"], [role="complementary"], [class*="ad-"], [id*="ad-"], [class*="ads"], [class*="popup"], [class*="sponsor"], [class*="banner"]'
+          )
+          .forEach((el) => el.remove());
+
+        const text = (clone.innerText || clone.textContent || "")
           .replace(/\s+/g, " ")
           .trim()
           .slice(0, 8000);
@@ -159,52 +180,65 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
     isExtension,
   };
 
-  const syncModelsFromApiKey = useCallback(async (apiKey: string) => {
-    setIsLoadingModels(true);
-    try {
-      const liveModels = await fetchModelsForApiKey(apiKey);
-      setAvailableModels(liveModels);
+  const syncModelsFromSecrets = useCallback(
+    async (secrets: Pick<StoredSecrets, "groqApiKey" | "openrouterApiKey">) => {
+      setIsLoadingModels(true);
+      try {
+        const liveModels = await fetchModelsForKeys({
+          groqApiKey: secrets.groqApiKey,
+          openrouterApiKey: secrets.openrouterApiKey,
+        });
+        setAvailableModels(liveModels);
 
-      const savedModel =
-        typeof window !== "undefined"
-          ? window.localStorage.getItem(SELECTED_MODEL_STORAGE_KEY)
-          : null;
+        const savedModel =
+          typeof window !== "undefined"
+            ? window.localStorage.getItem(SELECTED_MODEL_STORAGE_KEY)
+            : null;
 
-      setModelId((curr) => {
-        if (curr && liveModels.some((m) => m.id === curr)) {
-          return curr;
-        }
-        if (savedModel && liveModels.some((m) => m.id === savedModel)) {
-          return savedModel;
-        }
-        const firstId = liveModels[0]?.id ?? "";
-        if (firstId && typeof window !== "undefined") {
-          window.localStorage.setItem(SELECTED_MODEL_STORAGE_KEY, firstId);
-        }
-        return firstId;
-      });
-    } catch (err) {
-      setAvailableModels([]);
-      setModelId("");
-      setLocalError(
-        err instanceof Error
-          ? err.message
-          : "Could not fetch models for this Groq API key."
-      );
-    } finally {
-      setIsLoadingModels(false);
-    }
-  }, []);
+        setModelId((curr) => {
+          const matchesId = (candidate: string | null) =>
+            candidate
+              ? liveModels.find(
+                  (m) => m.id === candidate || m.rawModelId === candidate
+                )?.id
+              : undefined;
+
+          const keptCurr = matchesId(curr);
+          if (keptCurr) return keptCurr;
+
+          const keptSaved = matchesId(savedModel);
+          if (keptSaved) return keptSaved;
+
+          const firstId = liveModels[0]?.id ?? "";
+          if (firstId && typeof window !== "undefined") {
+            window.localStorage.setItem(SELECTED_MODEL_STORAGE_KEY, firstId);
+          }
+          return firstId;
+        });
+      } catch (err) {
+        setAvailableModels([]);
+        setModelId("");
+        setLocalError(
+          err instanceof Error
+            ? err.message
+            : "Could not fetch models for your API key."
+        );
+      } finally {
+        setIsLoadingModels(false);
+      }
+    },
+    []
+  );
 
   const handleRefreshModels = useCallback(async () => {
     setLocalError(null);
     const secrets = await decryptSecrets().catch(() => null);
-    if (secrets?.groqApiKey) {
-      await syncModelsFromApiKey(secrets.groqApiKey);
+    if (secrets?.groqApiKey || secrets?.openrouterApiKey) {
+      await syncModelsFromSecrets(secrets);
     } else {
       setKeyModalOpen(true);
     }
-  }, [syncModelsFromApiKey]);
+  }, [syncModelsFromSecrets]);
 
   function selectModel(nextId: string) {
     setModelId(nextId);
@@ -233,8 +267,8 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
         setVaultUnlocked(unlocked);
         if (unlocked) {
           const secrets = await decryptSecrets().catch(() => null);
-          if (secrets?.groqApiKey) {
-            await syncModelsFromApiKey(secrets.groqApiKey);
+          if (secrets?.groqApiKey || secrets?.openrouterApiKey) {
+            await syncModelsFromSecrets(secrets);
           }
         }
       }
@@ -243,7 +277,7 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
     loadConversations().then((loaded) => {
       setThreads(loaded);
     });
-  }, [syncModelsFromApiKey]);
+  }, [syncModelsFromSecrets]);
 
   useEffect(() => {
     if (
@@ -275,9 +309,9 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
       api: "/api/chat",
       fetch: async (url, init) => {
         const secrets = await decryptSecrets();
-        if (!secrets?.groqApiKey) {
+        if (!secrets?.groqApiKey && !secrets?.openrouterApiKey) {
           throw new Error(
-            "No decrypted Groq API key available. Click the Key button to insert or unlock your key."
+            "No decrypted API key available. Click the Key button to insert or unlock your key."
           );
         }
 
@@ -295,6 +329,8 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
           return runChatStream({
             messages: parsedBody.messages,
             groqApiKey: secrets.groqApiKey,
+            openrouterApiKey: secrets.openrouterApiKey,
+            customSystemPrompt: secrets.customSystemPrompt,
             tavilyApiKey: secrets.tavilyApiKey,
             modelId: cfg.modelId,
             webSearchEnabled: cfg.webSearchEnabled,
@@ -310,7 +346,12 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
 
         const headers = new Headers(init?.headers);
         headers.set("Content-Type", "application/json");
-        headers.set("x-groq-api-key", secrets.groqApiKey);
+        if (secrets.groqApiKey) {
+          headers.set("x-groq-api-key", secrets.groqApiKey);
+        }
+        if (secrets.openrouterApiKey) {
+          headers.set("x-openrouter-api-key", secrets.openrouterApiKey);
+        }
         if (secrets.tavilyApiKey) {
           headers.set("x-tavily-api-key", secrets.tavilyApiKey);
         }
@@ -321,6 +362,7 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
           body: JSON.stringify({
             ...parsedBody,
             modelId: cfg.modelId,
+            customSystemPrompt: secrets.customSystemPrompt,
             webSearchEnabled: cfg.webSearchEnabled,
             pageContext,
           }),
@@ -403,17 +445,19 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
     (async () => {
       try {
         const secrets = await decryptSecrets().catch(() => null);
-        if (!secrets?.groqApiKey) return;
+        if (!secrets?.groqApiKey && !secrets?.openrouterApiKey) return;
 
         // Pick fastest available model on the key so titling costs ~50 tokens on a separate TPM bucket
         const fastModel =
-          availableModels.find((m) => /20b|8b|instant|qwen/i.test(m.id))?.id ||
-          modelId;
+          availableModels.find((m) =>
+            /qwen|20b|8b|instant|free/i.test(m.rawModelId)
+          )?.id || modelId;
 
         let generatedTitle: string | null = null;
         if (isExtension && !secrets.vercelAppUrl) {
           generatedTitle = await generateSmartThreadTitle({
             groqApiKey: secrets.groqApiKey,
+            openrouterApiKey: secrets.openrouterApiKey,
             modelId: fastModel,
             firstUserText,
             firstAssistantText,
@@ -423,12 +467,18 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
             isExtension && secrets.vercelAppUrl
               ? `${secrets.vercelAppUrl.replace(/\/$/, "")}/api/title`
               : "/api/title";
+          const headers: Record<string, string> = {
+            "Content-Type": "application/json",
+          };
+          if (secrets.groqApiKey) {
+            headers["x-groq-api-key"] = secrets.groqApiKey;
+          }
+          if (secrets.openrouterApiKey) {
+            headers["x-openrouter-api-key"] = secrets.openrouterApiKey;
+          }
           const res = await fetch(endpoint, {
             method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "x-groq-api-key": secrets.groqApiKey,
-            },
+            headers,
             body: JSON.stringify({
               modelId: fastModel,
               firstUserText,
@@ -458,7 +508,9 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
     })();
   }, [status, messages, activeThreadId, threads, availableModels, modelId, isExtension]);
 
-  const hasEncryptedKey = Boolean(envelope?.hasGroqKey);
+  const hasEncryptedKey = Boolean(
+    envelope?.hasGroqKey || envelope?.hasOpenRouterKey
+  );
   const isKeyReady =
     hasEncryptedKey && (envelope?.mode === "device" || vaultUnlocked);
 
@@ -813,7 +865,8 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                                 )}
                               </div>
                               <p className="font-mono text-[11px] text-muted-foreground truncate">
-                                {m.id} · {m.ownedBy}
+                                {m.rawModelId} · {m.ownedBy}
+                                {m.note ? ` · ${m.note}` : ""}
                               </p>
                             </div>
                             {selected && (
@@ -921,8 +974,8 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                 setEnvelope(nextEnv);
                 setVaultUnlocked(Boolean(secrets));
                 setLocalError(null);
-                if (secrets?.groqApiKey) {
-                  await syncModelsFromApiKey(secrets.groqApiKey);
+                if (secrets?.groqApiKey || secrets?.openrouterApiKey) {
+                  await syncModelsFromSecrets(secrets);
                 }
               }}
               isExtension={isExtension}
@@ -1178,9 +1231,9 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
           onVaultUpdated={async (nextEnvelope, secrets) => {
             setEnvelope(nextEnvelope);
             setVaultUnlocked(Boolean(secrets));
-            if (secrets?.groqApiKey) {
+            if (secrets?.groqApiKey || secrets?.openrouterApiKey) {
               setLocalError(null);
-              await syncModelsFromApiKey(secrets.groqApiKey);
+              await syncModelsFromSecrets(secrets);
             } else {
               setAvailableModels([]);
               setModelId("");
