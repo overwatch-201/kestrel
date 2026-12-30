@@ -1159,8 +1159,8 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                 className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14.5px] text-foreground placeholder:text-muted-foreground focus:outline-none max-h-44 leading-relaxed"
               />
 
-              <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-                <div className="flex items-center gap-1.5 flex-wrap">
+              <div className="@container flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+                <div className="flex items-center gap-1.5 min-w-0 shrink-0">
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <button
@@ -1182,14 +1182,16 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                     type="button"
                     onClick={() => setWebSearchEnabled((v) => !v)}
                     aria-pressed={webSearchEnabled}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors duration-150 cursor-pointer ${
+                    aria-label="Live search"
+                    title="Live search"
+                    className={`inline-flex h-7 items-center justify-center gap-1.5 rounded-full border px-2 @[30rem]:px-2.5 text-xs font-medium transition-colors duration-150 cursor-pointer ${
                       webSearchEnabled
                         ? "border-primary/35 bg-primary/12 text-primary"
                         : "border-border bg-transparent text-muted-foreground hover:text-foreground"
                     }`}
                   >
                     <Globe className="h-3.5 w-3.5" />
-                    <span>Live search</span>
+                    <span className="hidden @[30rem]:inline">Live search</span>
                   </button>
 
                   {isExtension && (
@@ -1197,19 +1199,21 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                       type="button"
                       onClick={() => setIncludeTabContext((v) => !v)}
                       aria-pressed={includeTabContext}
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors duration-150 cursor-pointer ${
+                      aria-label="Read active tab"
+                      title="Read active tab"
+                      className={`inline-flex h-7 items-center justify-center gap-1.5 rounded-full border px-2 @[30rem]:px-2.5 text-xs font-medium transition-colors duration-150 cursor-pointer ${
                         includeTabContext
                           ? "border-primary/35 bg-primary/12 text-primary"
                           : "border-border bg-transparent text-muted-foreground hover:text-foreground"
                       }`}
                     >
                       <FileText className="h-3.5 w-3.5" />
-                      <span>Read active tab</span>
+                      <span className="hidden @[30rem]:inline">Read active tab</span>
                     </button>
                   )}
                 </div>
 
-                <div className="flex items-center gap-1.5 min-w-0">
+                <div className="flex items-center justify-end gap-1.5 min-w-0 flex-1">
                     {/* Dynamic API-Key Model Selector — zero hardcoded models */}
                     {!hasEncryptedKey || !isKeyReady ? (
                       <Button
@@ -1217,7 +1221,7 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                         variant="ghost"
                         size="sm"
                         onClick={() => setKeyModalOpen(true)}
-                        className="h-7 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground max-w-[220px]"
+                        className="h-7 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground min-w-0 max-w-full @[30rem]:max-w-[260px]"
                       >
                         <span className="truncate">
                           {!hasEncryptedKey
@@ -1241,10 +1245,10 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                             type="button"
                             variant="ghost"
                             size="sm"
-                            className="h-7 gap-1.5 rounded-full px-2.5 text-xs text-foreground font-medium max-w-[220px] sm:max-w-[320px]"
+                            className="h-7 gap-1.5 rounded-full px-2.5 text-xs text-foreground font-medium min-w-0 max-w-full @[30rem]:max-w-[320px]"
                           >
                             {currentModel && (
-                              <span className="hidden sm:inline text-muted-foreground font-normal">
+                              <span className="hidden @[30rem]:inline shrink-0 text-muted-foreground font-normal">
                                 {PROVIDER_LABELS[currentModel.provider]}
                                 <span className="mx-1 text-border">/</span>
                               </span>
@@ -1434,6 +1438,7 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                       size="icon"
                       onClick={() => stop()}
                       aria-label="Stop generating"
+                      className="shrink-0"
                     >
                       <Square className="h-3.5 w-3.5 fill-current" />
                     </Button>
@@ -1446,6 +1451,7 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                         isProcessingFiles
                       }
                       aria-label="Send message"
+                      className="shrink-0"
                     >
                       <ArrowUp className="h-4 w-4 stroke-[2.25]" />
                     </Button>
