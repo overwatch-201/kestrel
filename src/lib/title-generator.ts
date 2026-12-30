@@ -5,6 +5,8 @@ import { fetchModelsForKeys, parseCompositeModelId } from "./models";
 
 const ATTACHMENT_STRIP_RE =
   /<attachment\s+name="([^"]+)"\s+meta="([^"]+)">[\s\S]*?<\/attachment>/g;
+const REPLY_STRIP_RE =
+  /<reply_context(?:\s+[^>]*)?>[\s\S]*?<\/reply_context>/g;
 
 export function extractCleanSummarySeed(userRawText: string): {
   attachmentNames: string[];
@@ -16,6 +18,7 @@ export function extractCleanSummarySeed(userRawText: string): {
       attachmentNames.push(name);
       return "";
     })
+    .replace(REPLY_STRIP_RE, "")
     .replace(/\s+/g, " ")
     .trim();
 

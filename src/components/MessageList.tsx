@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  CornerUpLeft,
   FileCode2,
   FileText,
   Globe,
@@ -35,10 +36,17 @@ import {
 } from "@/lib/crypto-vault";
 import { verifyGroqApiKey } from "@/components/KeyVaultModal";
 
+export interface ReplyReference {
+  messageId: string;
+  author: "You" | "Kestrel";
+  excerpt: string;
+}
+
 interface MessageListProps {
   messages: UIMessage[];
   status: "submitted" | "streaming" | "ready" | "error";
-  onRegenerate: () => void;
+  onRetryMessage: (messageId?: string) => void;
+  onReplyToMessage: (ref: ReplyReference) => void;
   onQuickPrompt: (prompt: string) => void;
   hasKey: boolean;
   onOpenKeyModal: () => void;
@@ -272,20 +280,57 @@ function ReadWebpageRow({
 
 function parseUserDisplayContent(raw: string): {
   attachments: Array<{ name: string; meta: string }>;
+  replyQuotes: Array<{ targetId?: string; author: string; excerpt: string }>;
   cleanText: string;
 } {
   const attachments: Array<{ name: string; meta: string }> = [];
-  const stripped = raw
+  const replyQuotes: Array<{
+    targetId?: string;
+    author: string;
+    excerpt: string;
+  }> = [];
+
+  const withoutAttachments = raw.replace(
+    /<attachment\s+name="([^"]+)"\s+meta="([^"]+)">[\s\S]*?<\/attachment>\s*/g,
+    (_, name: string, meta: string) => {
+      attachments.push({ name, meta });
+      return "";
+    }
+  );
+
+  const withoutReplies = withoutAttachments
     .replace(
-      /<attachment\s+name="([^"]+)"\s+meta="([^"]+)">[\s\S]*?<\/attachment>\s*/g,
-      (_, name: string, meta: string) => {
-        attachments.push({ name, meta });
+      /<reply_context(?:\s+id="([^"]*)")?(?:\s+author="([^"]*)")?>([\s\S]*?)<\/reply_context>\s*/g,
+      (_, id: string | undefined, author: string | undefined, body: string) => {
+        replyQuotes.push({
+          targetId: id || undefined,
+          author: author || "Message",
+          excerpt: body.trim(),
+        });
         return "";
       }
     )
     .trim();
 
-  return { attachments, cleanText: stripped };
+  return { attachments, replyQuotes, cleanText: withoutReplies };
+}
+
+function extractReplySnippet(
+  messageElementId: string,
+  fallbackFullText: string
+): string {
+  if (typeof window !== "undefined") {
+    const sel = window.getSelection();
+    const selectedText = sel?.toString().trim() ?? "";
+    if (selectedText && sel?.anchorNode) {
+      const container = document.getElementById(messageElementId);
+      if (container && container.contains(sel.anchorNode)) {
+        return selectedText.slice(0, 320);
+      }
+    }
+  }
+  const compact = fallbackFullText.replace(/\s+/g, " ").trim();
+  return compact.length > 260 ? `${compact.slice(0, 260).trim()}…` : compact;
 }
 
 function CopyResponseButton({ text }: { text: string }) {
@@ -329,7 +374,8 @@ const SUGGESTED_PROMPTS = [
 export function MessageList({
   messages,
   status,
-  onRegenerate,
+  onRetryMessage,
+  onReplyToMessage,
   onQuickPrompt,
   hasKey,
   onOpenKeyModal,
@@ -339,6 +385,19 @@ export function MessageList({
   const [inlineKey, setInlineKey] = useState("");
   const [inlineBusy, setInlineBusy] = useState(false);
   const [inlineError, setInlineError] = useState<string | null>(null);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+
+  const isBusy = status === "submitted" || status === "streaming";
+
+  function jumpToReferencedMessage(targetId?: string) {
+    if (!targetId || typeof document === "undefined") return;
+    const el = document.getElementById(`msg-${targetId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      setHighlightedId(targetId);
+      setTimeout(() => setHighlightedId(null), 1600);
+    }
+  }
 
   async function handleInlineKeyEncrypt(e: React.FormEvent) {
     e.preventDefault();
@@ -347,8 +406,13 @@ export function MessageList({
     setInlineError(null);
     setInlineBusy(true);
     try {
-      await verifyGroqApiKey(candidate);
-      const secrets: StoredSecrets = { groqApiKey: candidate };
+      const isOpenRouter = candidate.startsWith("sk-or-");
+      if (!isOpenRouter) {
+        await verifyGroqApiKey(candidate);
+      }
+      const secrets: StoredSecrets = isOpenRouter
+        ? { groqApiKey: "", openrouterApiKey: candidate }
+        : { groqApiKey: candidate };
       const env = await encryptAndSaveSecrets(secrets, { mode: "device" });
       setInlineKey("");
       onInlineKeySaved(env, secrets);
@@ -356,7 +420,7 @@ export function MessageList({
       setInlineError(
         err instanceof Error
           ? err.message
-          : "Failed to verify or encrypt Groq key."
+          : "Failed to verify or encrypt API key."
       );
     } finally {
       setInlineBusy(false);
@@ -381,13 +445,13 @@ export function MessageList({
               What would you like to think through?
             </h1>
             <p className="text-[13.5px] text-muted-foreground max-w-[54ch] leading-relaxed">
-              Groq LPU streaming with live web search. Your API key stays
-              encrypted in your browser via WebCrypto AES-256-GCM—never in
-              Vercel or <code className="font-mono text-xs">.env</code>.
+              Groq LPU & OpenRouter streaming with live web search and file
+              uploads. API keys stay encrypted locally via WebCrypto
+              AES-256-GCM—never in Vercel or{" "}
+              <code className="font-mono text-xs">.env</code>.
             </p>
           </div>
 
-          {/* Progressive inline first-run key setup when no key is stored */}
           {!hasKey && (
             <form
               onSubmit={handleInlineKeyEncrypt}
@@ -396,14 +460,14 @@ export function MessageList({
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span className="inline-flex items-center gap-2 text-[13px] font-medium text-foreground">
                   <KeyRound className="h-3.5 w-3.5 text-primary shrink-0" />
-                  Connect your Groq API key
+                  Connect Groq or OpenRouter key
                 </span>
                 <button
                   type="button"
                   onClick={onOpenKeyModal}
                   className="text-xs text-muted-foreground hover:text-foreground underline underline-offset-4 cursor-pointer"
                 >
-                  Passphrase & options
+                  Passphrase & providers
                 </button>
               </div>
 
@@ -412,7 +476,7 @@ export function MessageList({
                   type="password"
                   value={inlineKey}
                   onChange={(e) => setInlineKey(e.target.value)}
-                  placeholder="Paste gsk_... key to encrypt locally"
+                  placeholder="Paste gsk_... or sk-or-... key to encrypt locally"
                   autoComplete="off"
                   spellCheck={false}
                   className="font-mono text-xs flex-1 min-w-0"
@@ -442,7 +506,6 @@ export function MessageList({
             </form>
           )}
 
-          {/* Editorial prompt list — clean quiet list rows with hairline rhythm */}
           <div className="divide-y divide-border/70 border-y border-border/70 min-w-0">
             {SUGGESTED_PROMPTS.slice(0, isExtension ? 3 : 4).map((prompt) => (
               <button
@@ -464,10 +527,14 @@ export function MessageList({
   }
 
   return (
-    <div className="flex-1 w-full max-w-[44rem] mx-auto px-4 sm:px-6 py-6 space-y-7">
+    <div className="flex-1 w-full max-w-[44rem] mx-auto px-4 sm:px-6 py-6 space-y-6">
       {messages.map((message, index) => {
         const isUser = message.role === "user";
-        const isLastAssistant = !isUser && index === messages.length - 1;
+        const isLastMessage = index === messages.length - 1;
+        const isLastAssistant = !isUser && isLastMessage;
+        const isUnansweredUser = isUser && isLastMessage && !isBusy;
+        const domId = `msg-${message.id}`;
+        const isHighlighted = highlightedId === message.id;
 
         const combinedText = message.parts
           .filter((p) => p.type === "text")
@@ -485,8 +552,35 @@ export function MessageList({
           );
 
           return (
-            <div key={message.id} className="flex justify-end">
-              <div className="max-w-[85%] space-y-2 flex flex-col items-end">
+            <div
+              key={message.id}
+              id={domId}
+              className={`group flex justify-end rounded-2xl transition-colors duration-300 ${
+                isHighlighted ? "bg-primary/8 p-1.5 -m-1.5" : ""
+              }`}
+            >
+              <div className="max-w-[85%] space-y-1.5 flex flex-col items-end">
+                {/* Quoted Reply Reference Pill */}
+                {parsed.replyQuotes.map((quote, qIdx) => (
+                  <button
+                    key={`${message.id}-quote-${qIdx}`}
+                    type="button"
+                    onClick={() => jumpToReferencedMessage(quote.targetId)}
+                    className="flex items-start gap-2 rounded-xl border border-border bg-muted/55 px-3 py-2 text-left text-xs text-muted-foreground hover:border-foreground/25 hover:text-foreground transition-colors max-w-full cursor-pointer"
+                  >
+                    <CornerUpLeft className="h-3.5 w-3.5 text-primary shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-medium text-foreground">
+                        Replying to {quote.author}
+                      </div>
+                      <p className="line-clamp-2 text-xs text-muted-foreground leading-snug">
+                        {quote.excerpt}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+
+                {/* Uploaded File / Image Chips */}
                 {(parsed.attachments.length > 0 || imageParts.length > 0) && (
                   <div className="flex flex-wrap justify-end gap-1.5">
                     {imageParts.map((img, imgIdx) =>
@@ -540,13 +634,69 @@ export function MessageList({
                     {parsed.cleanText}
                   </div>
                 )}
+
+                {/* User Message Actions: Always visible when unanswered/failed; hover-revealed otherwise */}
+                {!isBusy && (
+                  <div
+                    className={`flex items-center gap-0.5 transition-opacity ${
+                      isUnansweredUser
+                        ? "opacity-100"
+                        : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
+                    }`}
+                  >
+                    <Button
+                      type="button"
+                      variant={isUnansweredUser ? "secondary" : "ghost"}
+                      size="sm"
+                      className="h-7 px-2 text-xs"
+                      onClick={() => onRetryMessage(message.id)}
+                      title="Retry generating a response for this message"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>Retry</span>
+                    </Button>
+
+                    {parsed.cleanText && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        onClick={() =>
+                          onReplyToMessage({
+                            messageId: message.id,
+                            author: "You",
+                            excerpt: extractReplySnippet(
+                              domId,
+                              parsed.cleanText
+                            ),
+                          })
+                        }
+                        title="Quote & reply to this message"
+                      >
+                        <CornerUpLeft className="h-3 w-3" />
+                        <span>Reply</span>
+                      </Button>
+                    )}
+
+                    {parsed.cleanText && (
+                      <CopyResponseButton text={parsed.cleanText} />
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           );
         }
 
         return (
-          <article key={message.id} className="flex gap-3.5 items-start">
+          <article
+            key={message.id}
+            id={domId}
+            className={`group flex gap-3.5 items-start rounded-2xl transition-colors duration-300 ${
+              isHighlighted ? "bg-primary/8 p-2 -m-2" : ""
+            }`}
+          >
             <div className="mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-border bg-secondary text-primary">
               <KestrelMark className="h-3.5 w-3.5" />
             </div>
@@ -676,30 +826,49 @@ export function MessageList({
                 return null;
               })}
 
-              {isLastAssistant &&
-                (status === "submitted" || status === "streaming") &&
-                message.parts.length === 0 && (
-                  <div className="inline-flex items-center gap-2 py-1 text-xs text-muted-foreground">
-                    <span className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
-                    <span>Thinking…</span>
-                  </div>
-                )}
+              {isLastAssistant && isBusy && message.parts.length === 0 && (
+                <div className="inline-flex items-center gap-2 py-1 text-xs text-muted-foreground">
+                  <span className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
+                  <span>Thinking…</span>
+                </div>
+              )}
 
-              {status === "ready" && combinedText && (
+              {/* Assistant Action Row: Reply, Copy, Retry (available on ready AND error states) */}
+              {!isBusy && (combinedText || isLastAssistant) && (
                 <div className="flex items-center gap-0.5 pt-1.5 -ml-2">
-                  <CopyResponseButton text={combinedText} />
-                  {isLastAssistant && (
+                  {combinedText && (
                     <Button
                       type="button"
                       variant="ghost"
                       size="sm"
                       className="h-7 px-2 text-xs"
-                      onClick={onRegenerate}
+                      onClick={() =>
+                        onReplyToMessage({
+                          messageId: message.id,
+                          author: "Kestrel",
+                          excerpt: extractReplySnippet(domId, combinedText),
+                        })
+                      }
+                      title="Select text or click to reply with context"
                     >
-                      <RotateCcw className="h-3 w-3" />
-                      <span>Retry</span>
+                      <CornerUpLeft className="h-3 w-3" />
+                      <span>Reply</span>
                     </Button>
                   )}
+
+                  {combinedText && <CopyResponseButton text={combinedText} />}
+
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 px-2 text-xs"
+                    onClick={() => onRetryMessage(message.id)}
+                    title="Regenerate this response with the currently selected model"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>Retry</span>
+                  </Button>
                 </div>
               )}
             </div>
@@ -715,7 +884,7 @@ export function MessageList({
             </div>
             <span className="inline-flex items-center gap-2 text-xs text-muted-foreground">
               <span className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
-              Connecting to Groq…
+              Connecting…
             </span>
           </div>
         )}

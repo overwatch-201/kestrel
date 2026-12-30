@@ -31,6 +31,7 @@ export interface RunChatStreamParams {
   customSystemPrompt?: string;
   tavilyApiKey?: string;
   modelId?: string;
+  modelSupportsTools?: boolean;
   webSearchEnabled?: boolean;
   pageContext?: PageContextPayload | null;
   abortSignal?: AbortSignal;
@@ -43,7 +44,7 @@ function isToolUnsupportedError(error: unknown): boolean {
     error instanceof Error
       ? `${error.message} ${JSON.stringify((error as { data?: unknown }).data ?? "")}`
       : String(error);
-  return /tool calling.*not supported|tools.*not supported|function calling.*not supported/i.test(
+  return /tool calling.*not supported|tools.*not supported|function calling.*not supported|No endpoints found that support tool|Provider returned error/i.test(
     raw
   );
 }
@@ -249,18 +250,20 @@ function shouldEnableSearchForTurn(
     rawText.includes("<attachment ") ||
     lastUser.parts.some((p) => p.type === "file");
 
-  if (!hasFileAttachment) {
+  // When the user attaches a file or quotes a specific message to reply to, only search the web
+  // if their prompt explicitly asks to look something up online.
+  const hasReplyQuote = rawText.includes("<reply_context ");
+  if (!hasFileAttachment && !hasReplyQuote) {
     return true;
   }
 
-  // When the user attaches a file (.md, .pdf, .csv, code, etc.), only search the web
-  // if their prompt explicitly asks to look something up online.
-  const promptWithoutAttachment = rawText
+  const promptWithoutBlocks = rawText
     .replace(/<attachment[\s\S]*?<\/attachment>/g, " ")
+    .replace(/<reply_context[\s\S]*?<\/reply_context>/g, " ")
     .trim();
 
   return /\b(search( the)? web|search online|look up online|check online|find online|verify online|fact[- ]check|on the internet)\b/i.test(
-    promptWithoutAttachment
+    promptWithoutBlocks
   );
 }
 
@@ -271,6 +274,7 @@ export async function runChatStream({
   customSystemPrompt,
   tavilyApiKey,
   modelId,
+  modelSupportsTools = true,
   webSearchEnabled = true,
   pageContext,
   abortSignal,
@@ -353,6 +357,7 @@ export async function runChatStream({
 
   const gatheredEvidence: string[] = [];
   const canAttemptTools =
+    modelSupportsTools &&
     shouldEnableSearchForTurn(messages, webSearchEnabled) &&
     !modelsWithoutToolSupport.has(selectedComposite);
   const tools = canAttemptTools
@@ -523,6 +528,14 @@ export async function runChatStream({
             )
           ) {
             return `Model "${rawModelId}" is text-only and does not accept image pixels. Switch to a vision-capable model or upload PDFs, code, text, CSV, JSON, or audio instead.`;
+          }
+          if (/Provider returned error/i.test(err.message)) {
+            return `Upstream provider for "${rawModelId}" returned an error (often overloaded on free clusters). Click Retry or pick another model from the dropdown.`;
+          }
+          if (
+            /No endpoints found|credits|insufficient/i.test(err.message)
+          ) {
+            return `"${rawModelId}" requires OpenRouter credits or has no free endpoint active right now. Pick a "Free" tagged model or click Retry.`;
           }
           if (
             /rate_limit|tokens per minute|TPM|Request too large/i.test(

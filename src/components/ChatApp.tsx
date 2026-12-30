@@ -8,6 +8,7 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
+  CornerUpLeft,
   FileCode2,
   FileText,
   Globe,
@@ -20,6 +21,7 @@ import {
   Paperclip,
   Plus,
   RefreshCw,
+  RotateCcw,
   Square,
   Sun,
   Trash2,
@@ -52,7 +54,7 @@ import {
 } from "@/lib/attachments";
 import { KestrelMark } from "@/components/KestrelMark";
 import { KeyVaultModal } from "@/components/KeyVaultModal";
-import { MessageList } from "@/components/MessageList";
+import { MessageList, type ReplyReference } from "@/components/MessageList";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -142,9 +144,12 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
 
-  // Strictly dynamic models fetched from the user's Groq API key — zero hardcoded defaults
+  // Strictly dynamic models fetched from the user's API keys — zero hardcoded defaults
   const [availableModels, setAvailableModels] = useState<GroqLiveModel[]>([]);
   const [modelId, setModelId] = useState<string>("");
+  const [modelFilter, setModelFilter] = useState<"all" | "open" | "free">(
+    "all"
+  );
   const [isLoadingModels, setIsLoadingModels] = useState<boolean>(false);
 
   const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(true);
@@ -157,6 +162,9 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
   const [keyModalOpen, setKeyModalOpen] = useState<boolean>(false);
 
   const [input, setInput] = useState<string>("");
+  const [replyReference, setReplyReference] = useState<ReplyReference | null>(
+    null
+  );
   const [attachments, setAttachments] = useState<PreparedAttachment[]>([]);
   const [isProcessingFiles, setIsProcessingFiles] = useState<boolean>(false);
   const [isDraggingOver, setIsDraggingOver] = useState<boolean>(false);
@@ -167,14 +175,19 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const titlingInFlightRef = useRef<Set<string>>(new Set());
 
+  const currentModel =
+    availableModels.find((m) => m.id === modelId) ?? availableModels[0] ?? null;
+
   const runtimeConfigRef = useRef({
-    modelId,
+    modelId: currentModel?.id || modelId,
+    modelSupportsTools: currentModel?.supportsTools ?? true,
     webSearchEnabled,
     includeTabContext,
     isExtension,
   });
   runtimeConfigRef.current = {
-    modelId,
+    modelId: currentModel?.id || modelId,
+    modelSupportsTools: currentModel?.supportsTools ?? true,
     webSearchEnabled,
     includeTabContext,
     isExtension,
@@ -333,6 +346,7 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
             customSystemPrompt: secrets.customSystemPrompt,
             tavilyApiKey: secrets.tavilyApiKey,
             modelId: cfg.modelId,
+            modelSupportsTools: cfg.modelSupportsTools,
             webSearchEnabled: cfg.webSearchEnabled,
             pageContext,
             abortSignal: init?.signal ?? undefined,
@@ -362,6 +376,7 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
           body: JSON.stringify({
             ...parsedBody,
             modelId: cfg.modelId,
+            modelSupportsTools: cfg.modelSupportsTools,
             customSystemPrompt: secrets.customSystemPrompt,
             webSearchEnabled: cfg.webSearchEnabled,
             pageContext,
@@ -514,8 +529,28 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
   const isKeyReady =
     hasEncryptedKey && (envelope?.mode === "device" || vaultUnlocked);
 
-  const currentModel =
-    availableModels.find((m) => m.id === modelId) ?? availableModels[0] ?? null;
+  const filteredModels = useMemo(() => {
+    if (modelFilter === "open") {
+      return availableModels.filter((m) => m.restrictionLevel !== "strict");
+    }
+    if (modelFilter === "free") {
+      return availableModels.filter((m) => m.isFree);
+    }
+    return availableModels;
+  }, [availableModels, modelFilter]);
+
+  async function handleRetryMessage(targetMessageId?: string) {
+    if (messages.length === 0) return;
+    setLocalError(null);
+    clearError();
+    if (!hasEncryptedKey || !isKeyReady) {
+      setKeyModalOpen(true);
+      return;
+    }
+    await regenerate(
+      targetMessageId ? { messageId: targetMessageId } : undefined
+    );
+  }
 
   async function handleIncomingFiles(fileList: FileList | File[]) {
     const files = Array.from(fileList);
@@ -572,15 +607,19 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
     }
 
     const payload = buildMessagePayloadFromAttachments(trimmed, attachments);
+    const replyBlock = replyReference
+      ? `<reply_context id="${replyReference.messageId}" author="${replyReference.author}">\n${replyReference.excerpt}\n</reply_context>\n\n`
+      : "";
 
     setInput("");
     setAttachments([]);
+    setReplyReference(null);
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
     }
 
     await sendMessage({
-      text: payload.text,
+      text: `${replyBlock}${payload.text}`,
       ...(payload.files ? { files: payload.files } : {}),
     });
   }
@@ -591,6 +630,8 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
     }
     setActiveThreadId(makeThreadId());
     setMessages([]);
+    setReplyReference(null);
+    setAttachments([]);
     setLocalError(null);
     clearError();
     if (isExtension || window.innerWidth < 1024) {
@@ -603,11 +644,14 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
       stop();
     }
     setActiveThreadId(thread.id);
-    if (
-      thread.modelId &&
-      availableModels.some((m) => m.id === thread.modelId)
-    ) {
-      selectModel(thread.modelId);
+    setReplyReference(null);
+    const matched = thread.modelId
+      ? availableModels.find(
+          (m) => m.id === thread.modelId || m.rawModelId === thread.modelId
+        )
+      : undefined;
+    if (matched) {
+      selectModel(matched.id);
     } else if (availableModels[0]) {
       selectModel(availableModels[0].id);
     }
@@ -825,52 +869,105 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                       type="button"
                       variant="ghost"
                       size="sm"
-                      className="gap-1.5 text-foreground font-medium max-w-[195px] sm:max-w-none"
+                      className="gap-1.5 text-foreground font-medium max-w-[205px] sm:max-w-none"
                     >
                       <span className="truncate">
                         {currentModel
                           ? currentModel.name
                           : "No chat models enabled"}
                       </span>
+                      {currentModel &&
+                        currentModel.restrictionLevel !== "strict" && (
+                          <span
+                            className={`hidden sm:inline-block rounded-full border px-1.5 py-0.2 text-[10px] font-medium ${
+                              currentModel.restrictionLevel === "unrestricted"
+                                ? "border-verified/35 bg-verified/12 text-verified"
+                                : "border-primary/30 bg-primary/10 text-primary"
+                            }`}
+                          >
+                            {currentModel.restrictionLevel === "unrestricted"
+                              ? "Unrestricted"
+                              : "No Filter"}
+                          </span>
+                        )}
                       <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent
                     align="start"
-                    className="w-76 max-h-[68vh] overflow-y-auto"
+                    className="w-84 max-h-[72vh] overflow-y-auto"
                   >
-                    {availableModels.length === 0 ? (
+                    {/* Quick Restriction & Free Filter Tabs */}
+                    <div
+                      className="flex items-center gap-1 px-1.5 pt-1 pb-2 border-b border-border mb-1"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {(
+                        [
+                          { id: "all", label: "All" },
+                          { id: "open", label: "No Restrictions" },
+                          { id: "free", label: "Free Only" },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setModelFilter(tab.id);
+                          }}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                            modelFilter === tab.id
+                              ? "bg-accent text-foreground"
+                              : "text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {filteredModels.length === 0 ? (
                       <div className="px-3 py-2.5 text-xs text-muted-foreground">
-                        No active chat models were returned for this API key.
+                        No models match this filter on your current API key(s).
                       </div>
                     ) : (
-                      availableModels.map((m) => {
+                      filteredModels.map((m) => {
                         const selected = m.id === (currentModel?.id ?? modelId);
                         const ctxBadge = formatContextWindow(m.contextWindow);
+                        const badgeClass =
+                          m.restrictionLevel === "unrestricted"
+                            ? "border-verified/35 bg-verified/12 text-verified"
+                            : m.restrictionLevel === "open"
+                            ? "border-primary/30 bg-primary/10 text-primary"
+                            : "border-border bg-secondary text-muted-foreground";
+
                         return (
                           <DropdownMenuItem
                             key={m.id}
                             onSelect={() => selectModel(m.id)}
                             className="flex items-start justify-between gap-2"
                           >
-                            <div className="space-y-0.5 min-w-0">
-                              <div className="flex items-center gap-2">
+                            <div className="space-y-0.5 min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-1.5">
                                 <span className="font-medium text-foreground truncate">
                                   {m.name}
                                 </span>
-                                {ctxBadge && (
-                                  <span className="text-[11px] text-muted-foreground tabular-nums shrink-0">
-                                    {ctxBadge}
-                                  </span>
-                                )}
+                                <span
+                                  className={`rounded-full border px-1.5 py-0.2 text-[10px] font-medium shrink-0 ${badgeClass}`}
+                                >
+                                  {m.policyLabel}
+                                </span>
                               </div>
                               <p className="font-mono text-[11px] text-muted-foreground truncate">
-                                {m.rawModelId} · {m.ownedBy}
-                                {m.note ? ` · ${m.note}` : ""}
+                                {m.ownedBy}
+                                {ctxBadge ? ` · ${ctxBadge}` : ""} ·{" "}
+                                {m.rawModelId}
                               </p>
                             </div>
                             {selected && (
-                              <Check className="h-3.5 w-3.5 text-primary shrink-0 mt-0.5" />
+                              <Check className="h-3.5 w-3.5 text-primary shrink-0 mt-1" />
                             )}
                           </DropdownMenuItem>
                         );
@@ -966,7 +1063,11 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
             <MessageList
               messages={messages}
               status={status}
-              onRegenerate={() => regenerate()}
+              onRetryMessage={(msgId) => handleRetryMessage(msgId)}
+              onReplyToMessage={(ref) => {
+                setReplyReference(ref);
+                setTimeout(() => textareaRef.current?.focus(), 20);
+              }}
               onQuickPrompt={(prompt) => submitPrompt(prompt)}
               hasKey={hasEncryptedKey}
               onOpenKeyModal={() => setKeyModalOpen(true)}
@@ -988,19 +1089,33 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
               <div className="flex items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2 text-xs text-destructive">
                 <div className="flex items-center gap-2 min-w-0">
                   <AlertCircle className="h-4 w-4 shrink-0" />
-                  <span className="truncate">{displayedError}</span>
+                  <span className="line-clamp-2">{displayedError}</span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLocalError(null);
-                    clearError();
-                  }}
-                  className="rounded-md p-0.5 hover:bg-destructive/15 cursor-pointer"
-                  aria-label="Dismiss error"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {messages.length > 0 &&
+                    status !== "streaming" &&
+                    status !== "submitted" && (
+                      <button
+                        type="button"
+                        onClick={() => handleRetryMessage()}
+                        className="inline-flex items-center gap-1 rounded-lg border border-destructive/35 bg-destructive/15 px-2.5 py-1 text-xs font-medium text-destructive hover:bg-destructive/25 transition-colors cursor-pointer"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        Retry
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocalError(null);
+                      clearError();
+                    }}
+                    className="rounded-md p-1 hover:bg-destructive/15 cursor-pointer"
+                    aria-label="Dismiss error"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -1014,7 +1129,7 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
               className="rounded-2xl border border-border bg-card transition-colors duration-150 focus-within:border-foreground/30"
             >
               {isExtension && includeTabContext && activeTabPreview && (
-                <div className="flex items-center justify-between gap-2 border-b border-border px-3.5 py-1.5 text-xs text-muted-foreground bg-muted/45 rounded-t-2xl">
+                <div className="flex items-center justify-between gap-2 border-b border-border px-3.5 py-1.5 text-xs text-muted-foreground bg-muted/45 first:rounded-t-2xl">
                   <span className="truncate">
                     Reading tab:{" "}
                     <strong className="font-medium text-foreground">
@@ -1026,6 +1141,31 @@ export function ChatApp({ isExtension = false }: ChatAppProps) {
                     onClick={() => setIncludeTabContext(false)}
                     className="text-muted-foreground hover:text-foreground cursor-pointer"
                     aria-label="Stop sharing active tab"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {/* Quoted Message Reference Strip (Reply to Chat) */}
+              {replyReference && (
+                <div className="flex items-start justify-between gap-2.5 border-b border-border bg-muted/40 px-3.5 py-2 text-xs first:rounded-t-2xl">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <CornerUpLeft className="h-3.5 w-3.5 text-primary shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <span className="font-medium text-foreground">
+                        Replying to {replyReference.author}
+                      </span>
+                      <p className="text-muted-foreground line-clamp-2 leading-snug mt-0.5">
+                        {replyReference.excerpt}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReplyReference(null)}
+                    className="rounded-md p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground shrink-0 cursor-pointer"
+                    aria-label="Cancel reply reference"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>

@@ -15,6 +15,8 @@ const MAX_THREADS = 50;
 
 const ATTACHMENT_BLOCK_RE =
   /<attachment\s+name="([^"]+)"\s+meta="([^"]+)">[\s\S]*?<\/attachment>/g;
+const REPLY_CONTEXT_RE =
+  /<reply_context(?:\s+[^>]*)?>[\s\S]*?<\/reply_context>/g;
 
 function hasChromeStorage(): boolean {
   return (
@@ -44,6 +46,7 @@ export function deriveThreadTitle(messages: UIMessage[]): string {
       attachmentNames.push(name);
       return "";
     })
+    .replace(REPLY_CONTEXT_RE, "")
     .replace(/\s+/g, " ")
     .trim();
 
@@ -106,6 +109,7 @@ export async function loadConversations(): Promise<ConversationThread[]> {
       if (
         !thread.title ||
         thread.title.includes("<attachment") ||
+        thread.title.includes("<reply_context") ||
         thread.title === "New conversation"
       ) {
         const cleanTitle = deriveThreadTitle(thread.messages ?? []);

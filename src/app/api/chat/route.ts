@@ -34,6 +34,7 @@ export async function POST(req: Request) {
     const body = (await req.json()) as {
       messages?: UIMessage[];
       modelId?: string;
+      modelSupportsTools?: boolean;
       customSystemPrompt?: string;
       webSearchEnabled?: boolean;
       pageContext?: PageContextPayload | null;
@@ -53,6 +54,7 @@ export async function POST(req: Request) {
       customSystemPrompt: body.customSystemPrompt,
       tavilyApiKey,
       modelId: body.modelId,
+      modelSupportsTools: body.modelSupportsTools ?? true,
       webSearchEnabled: body.webSearchEnabled ?? true,
       pageContext: body.pageContext,
       abortSignal: req.signal,

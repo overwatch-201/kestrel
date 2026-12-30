@@ -416,7 +416,10 @@ export function KeyVaultModal({
                         htmlFor="groq-api-key"
                         className="text-xs font-medium text-foreground"
                       >
-                        Groq API key
+                        Groq API key{" "}
+                        <span className="text-muted-foreground font-normal">
+                          (Free · Qwen unmoderated + GPT-OSS strict)
+                        </span>
                       </label>
                       <a
                         href="https://console.groq.com/keys"
@@ -468,8 +471,8 @@ export function KeyVaultModal({
                         className="text-xs font-medium text-foreground"
                       >
                         OpenRouter API key{" "}
-                        <span className="text-muted-foreground font-normal">
-                          (optional · free & unrestricted models)
+                        <span className="text-verified font-normal">
+                          (Unrestricted & unmoderated free models)
                         </span>
                       </label>
                       <a
